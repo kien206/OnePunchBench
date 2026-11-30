@@ -140,6 +140,60 @@ def test_canonical_family_and_real_config():
     assert canonical_family("Meta-Llama/Llama-3.2-1B", {"meta-llama/llama-3*": "llama3"}) == "llama3"
     assert canonical_family("Qwen/Qwen2.5-0.5B") == "qwen/qwen2.5-0.5b"
     cfg = load_splits_config("data/splits.yaml")
-    assert {"val", "calib", "testA", "cutoff_date"} <= set(cfg)
-    listed = [p for k in ("val", "calib", "testA") for p in cfg[k]]
+    assert {"calib", "testB", "testA", "train", "cutoff_date"} <= set(cfg)
+    listed = [p for k in ("val", "calib", "testS", "testB", "testA", "train") for p in cfg.get(k) or []]
     assert len(listed) == len(set(listed))
+
+
+def test_listed_train_and_testb_beat_the_cutoff(df):
+    d = df.copy()
+    for pre in ("org3", "org0"):
+        d.loc[d["model_id"].str.startswith(pre), "release_date"] = "2025-06-01"  # whole family after the cutoff
+    base = {**CFG, "val": [], "calib": [], "testA": []}
+    out = assign_splits(d, base)
+    assert split_of(out, "org3/model3-0") == "testB" and split_of(out, "org0/model0-0") == "testB"  # default
+    out = assign_splits(d, {**base, "train": ["org0/model0-0"], "testB": ["org3/model3-0"]})
+    assert split_of(out, "org0/model0-0") == "train"   # listed train beats the cutoff
+    assert split_of(out, "org3/model3-0") == "testB"
+    d2 = df.copy()  # an old family listed in testB is testB although the cutoff does not apply
+    out = assign_splits(d2, {**base, "testB": ["org3/model3-0"]})
+    assert split_of(out, "org3/model3-0") == "testB" and split_of(out, "org0/model0-0") == "train"
+
+
+def test_testb_list_beats_testa_list_and_order(df):
+    cfg = {**CFG, "val": ["org1/model1-0"], "testA": ["org3/model3-*", "org4/model4-0"], "testB": ["org3/model3-0"],
+           "train": ["org4/model4-0"]}
+    out = assign_splits(df, cfg)
+    assert split_of(out, "org3/model3-0") == "testB"   # testB is checked before testA
+    assert split_of(out, "org4/model4-0") == "testA"   # testA is checked before train
+    cfg = {**cfg, "calib": ["org1/model1-0"]}
+    assert split_of(assign_splits(df, cfg), "org1/model1-0") == "val"  # val before calib
+
+
+def test_tests_list_beats_testb_and_testa(df):
+    cfg = {**CFG, "val": [], "calib": [], "testA": ["org3/model3-0"], "testB": ["org3/model3-0"],
+           "testS": ["org3/model3-0"]}
+    out = assign_splits(df, cfg)
+    assert split_of(out, "org3/model3-0") == "testS" and split_of(out, "org0/model0-0") == "train"
+    out = assign_splits(df, {**CFG, "val": [], "overrides": {"org0/model0-1": "testS"}})
+    assert out.set_index("model_id").loc["org0/model0-1", "split"] == "testS"
+
+
+def test_testc_arch_beats_lists_and_cutoff(df):
+    d = df.copy()
+    d.loc[d["model_id"].str.startswith("org4"), "arch"] = "MambaForCausalLM"
+    d.loc[d["model_id"].str.startswith("org4"), "release_date"] = "2025-06-01"
+    cfg = {**CFG, "testB": ["org4/model4-0"], "train": ["org4/model4-0"], "val": ["org4/model4-0"]}
+    assert split_of(assign_splits(d, cfg), "org4/model4-0") == "testC"
+
+
+def test_override_file_is_merged(tmp_path, df):
+    (tmp_path / "splits.yaml").write_text(
+        "cutoff_date: '2025-03-13'\ntestC: {archs: ['*Moe*']}\noverrides: {org1/model1-1: val, org1/model1-2: calib}\n")
+    assert load_splits_config(tmp_path / "splits.yaml")["overrides"] == {"org1/model1-1": "val", "org1/model1-2": "calib"}
+    (tmp_path / "split_overrides.yaml").write_text("org1/model1-1: testA\norg2/model2-1: val\n")
+    cfg = load_splits_config(tmp_path / "splits.yaml")
+    assert cfg["overrides"] == {"org1/model1-1": "testA", "org1/model1-2": "calib", "org2/model2-1": "val"}  # file wins
+    out = assign_splits(df, {**CFG, "overrides": cfg["overrides"]}).set_index("model_id")["split"]
+    assert out["org1/model1-1"] == "testA" and out["org1/model1-2"] == "calib" and out["org2/model2-1"] == "val"
+    assert out["org1/model1-0"] == "train"

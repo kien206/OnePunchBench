@@ -24,6 +24,35 @@ def standardize_scales(S_train: np.ndarray, standardize: bool = True, eps: float
     return np.where(sig < eps, 1.0, sig)
 
 
+def benchmark_weights(S_train: np.ndarray, n_items, mode: str | None = "noise") -> np.ndarray:
+    """Loss weight w_k of each benchmark, from the training scores only.
+
+    mode None: ones. mode "noise": w_k = 1 - (sampling noise share), clipped to [0, 1]; the noise share
+    is mean_M p(1-p)/n_k (binomial variance of the measured score) over the variance of the scores
+    across the training models. A benchmark that mostly measures luck counts little.
+    """
+    S = np.asarray(S_train, dtype=np.float64)
+    if mode is None:
+        return np.ones(S.shape[1])
+    if mode != "noise":
+        raise ValueError(f"benchmark_weights must be null or 'noise', got {mode!r}")
+    var = S.var(axis=0)
+    noise = (S * (1.0 - S) / np.asarray(n_items, dtype=np.float64)).mean(axis=0)
+    # constant column: sigma is 1 there and the loss is ~0, so its weight does not matter
+    w = np.clip(1.0 - noise / np.where(var > 0, var, np.inf), 0.0, 1.0)
+    if not w.any():
+        raise ValueError("every benchmark is sampling noise on the training models (all weights are 0)")
+    return w
+
+
+def weighted_mean(err2, weights=None):
+    """Mean of squared errors [..., N, K] over models and benchmarks, benchmarks weighted (None: equal)."""
+    if weights is None:
+        return err2.mean((-2, -1))
+    w = torch.as_tensor(np.asarray(weights, dtype=np.float64))
+    return (err2 * w).sum(-1).mean(-1) / w.sum()
+
+
 def _t(x) -> torch.Tensor:
     return torch.as_tensor(x).to(torch.float64) if not isinstance(x, torch.Tensor) else x.to(torch.float64)
 
@@ -48,19 +77,20 @@ def fit_predict(Phi_in: torch.Tensor, S_in: torch.Tensor, Phi_out: torch.Tensor,
     return mu_s + fitted.predict(Phi_out - mu_f) * sig
 
 
-def _split_loss(Phi_in, S_in, Phi_out, S_out, readout, sigma, center) -> torch.Tensor:
-    """||(pred - S_out)/sigma||_F^2 / (N_out K); [...,] over the leading prompt dim."""
+def _split_loss(Phi_in, S_in, Phi_out, S_out, readout, sigma, center, weights=None) -> torch.Tensor:
+    """||(pred - S_out)/sigma||_F^2 / (N_out K), benchmarks weighted; [...,] over the leading prompt dim."""
     S_out = _t(S_out)
     pred = fit_predict(Phi_in, S_in, Phi_out, readout, sigma, center)
     sig = 1.0 if sigma is None else _t(sigma)
-    return (((pred - S_out) / sig) ** 2).mean(dim=(-2, -1))
+    return weighted_mean(((pred - S_out) / sig) ** 2, weights)
 
 
 def episode_losses(Phi, S, episodes: Sequence[Episode], readout: Readout, sigma=None,
-                   center: bool = True) -> torch.Tensor:
+                   center: bool = True, weights=None) -> torch.Tensor:
     """Per-episode outer losses l_e.
 
     Phi: [N, d] -> returns [E];  Phi: [N, P, d] (P prompts) -> returns [E, P].
+    weights: [K] benchmark weights of the outer loss (None: equal). The readout fit is not weighted.
     Gradients flow through centering and the readout fit back to Phi.
     """
     Phi, S = _t(Phi), _t(S)
@@ -69,23 +99,30 @@ def episode_losses(Phi, S, episodes: Sequence[Episode], readout: Readout, sigma=
     out = []
     for ep in episodes:
         i, o = torch.as_tensor(ep.in_idx), torch.as_tensor(ep.out_idx)
-        out.append(_split_loss(Phi[..., i, :], S[i], Phi[..., o, :], S[o], readout, sigma, center))
+        out.append(_split_loss(Phi[..., i, :], S[i], Phi[..., o, :], S[o], readout, sigma, center, weights))
     return torch.stack(out)
 
 
 def episode_loss(Phi, S, episodes: Sequence[Episode], readout: Readout, sigma=None,
-                 center: bool = True) -> torch.Tensor:
+                 center: bool = True, weights=None) -> torch.Tensor:
     """Mean over episodes of l_e: scalar for Phi [N, d], [P] for Phi [N, P, d]."""
-    return episode_losses(Phi, S, episodes, readout, sigma, center).mean(0)
+    return episode_losses(Phi, S, episodes, readout, sigma, center, weights).mean(0)
 
 
-def validation_loss(Phi_train, S_train, Phi_val, S_val, readout: Readout, sigma=None,
-                    center: bool = True) -> torch.Tensor:
-    """Fit on all training models, score on the validation models (same normalization).
+def lofo_loss(Phi, S, families: Sequence, readout: Readout, sigma=None, center: bool = True,
+              weights=None) -> float:
+    """Leave-one-family-out loss of one prompt on the training models (no grad, unclipped).
 
-    Phi [N, d] -> scalar; Phi [N, P, d] -> [P].
+    Each family is predicted by the readout fitted on all other families; the squared errors are then
+    averaged over all models. Phi [N, d], S [N, K]. Same units, sigma and weights as the episodic loss.
     """
-    Phi_train, Phi_val = _t(Phi_train), _t(Phi_val)
-    if Phi_train.ndim == 3:
-        Phi_train, Phi_val = Phi_train.permute(1, 0, 2), Phi_val.permute(1, 0, 2)
-    return _split_loss(Phi_train, _t(S_train), Phi_val, S_val, readout, sigma, center)
+    Phi, S = _t(Phi), _t(S)
+    fam = np.asarray(families)
+    sig = 1.0 if sigma is None else _t(sigma)
+    err2 = torch.empty_like(S)
+    with torch.no_grad():
+        for f in sorted(set(fam.tolist())):
+            te, tr = torch.as_tensor(fam == f), torch.as_tensor(fam != f)
+            pred = fit_predict(Phi[tr], S[tr], Phi[te], readout, sigma, center)
+            err2[te] = ((pred - S[te]) / sig) ** 2
+    return float(weighted_mean(err2, weights))

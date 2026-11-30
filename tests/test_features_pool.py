@@ -43,3 +43,21 @@ def test_pool_matches_direct_and_moves_weights(capacity_gb):
     finally:
         pool.clear()
     assert pool.host_bytes == 0
+
+
+def test_compact_host_gives_identical_logprobs():
+    """SmolLM2 ships bf16 weights: the bf16 host copy must reproduce the float32 features exactly."""
+    out = {}
+    for compact in (False, True):
+        pool = ModelPool(2.0, "cuda", batch_size=2, compact_host=compact)
+        try:
+            for _ in range(2):  # the second acquire restores from the host copy
+                be = pool.acquire(SPEC)
+                out[compact] = be.token_logprobs(PROMPTS, b"\n")
+                pool.release(SPEC)
+            out[(compact, "bytes")] = pool.host_bytes
+        finally:
+            pool.clear()
+    for a, b in zip(out[False], out[True]):
+        np.testing.assert_array_equal(a.logprobs, b.logprobs)
+    assert out[(True, "bytes")] < 0.6 * out[(False, "bytes")]

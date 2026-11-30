@@ -3,7 +3,7 @@
 FROZEN: every subpackage codes against these definitions. Change them only in
 coordination with all owners (data, features, readout/episodes/search/eval).
 
-Notation follows formulation_draft.txt (bilevel section):
+Notation follows docs/formulation_draft.txt (bilevel section):
   p      prompt, stored as raw bytes
   p0     fixed prefix (default b"\\n"), tokenized separately, belongs to no chunk
   d      number of byte chunks = feature dimension
@@ -18,10 +18,10 @@ from typing import Any, Protocol, Sequence, runtime_checkable
 import numpy as np
 
 # --------------------------------------------------------------------------
-# Table schemas (data/registry.parquet and data/scores/scores.parquet)
+# Table schemas (data/registry/registry.json and data/scores/scores.json; parquet = old backup)
 # --------------------------------------------------------------------------
 
-#: Columns of registry.parquet, one row per (model_id, revision).
+#: Columns of the registry, one row per (model_id, revision).
 REGISTRY_COLUMNS: tuple[str, ...] = (
     "model_id",          # HF repo id, e.g. "Qwen/Qwen2.5-0.5B-Instruct"
     "revision",          # HF commit sha or "main"
@@ -41,11 +41,11 @@ REGISTRY_COLUMNS: tuple[str, ...] = (
     "chat_template",     # bool, lm-eval ground truth uses the chat template (archive column)
     "on_hub",            # bool, weights still downloadable
     "tier",              # "S" (search, <= ~2-4B) | "R" (readout/eval only)
-    "split",             # "train" | "val" | "calib" | "testA" | "testB" | "testC" | "excluded"
+    "split",             # "train" | "calib" | "testA" | "testB" | "testC" | "testS" | "excluded" ("val": retired)
     "surrogate_group",   # str | None, e.g. "qwen2" -- only for train models used for gradients
 )
 
-#: Columns of scores.parquet, long format: one row per (model, benchmark, source).
+#: Columns of the score table, long format: one row per (model, benchmark, source).
 SCORE_COLUMNS: tuple[str, ...] = (
     "model_id",
     "revision",
@@ -58,7 +58,8 @@ SCORE_COLUMNS: tuple[str, ...] = (
     "date",              # ISO date the score was produced
 )
 
-SPLITS: tuple[str, ...] = ("train", "val", "calib", "testA", "testB", "testC", "excluded")
+#: "val" is retired (2026-11-29): no role uses it; kept so that old registries stay readable.
+SPLITS: tuple[str, ...] = ("train", "val", "calib", "testA", "testB", "testC", "testS", "excluded")
 
 
 @dataclass(frozen=True)

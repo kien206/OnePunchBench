@@ -14,11 +14,19 @@ import yaml
 from onepunch.data.census import norm_id, resolve_roots
 from onepunch.types import SPLITS
 
-LISTED_SPLITS = ("val", "calib", "testA")
+# checked in this order; the first list that matches the family wins
+# ("val" is retired; it stays here only so that an old splits.yaml keeps its meaning)
+LISTED_SPLITS = ("val", "calib", "testS", "testB", "testA", "train")
 
 
 def load_splits_config(path: str | Path = "data/splits.yaml") -> dict[str, Any]:
-    return yaml.safe_load(Path(path).read_text()) or {}
+    """Read splits.yaml; `split_overrides.yaml` next to it (model_id: split) is merged into `overrides`."""
+    path = Path(path)
+    cfg = yaml.safe_load(path.read_text()) or {}
+    extra = path.with_name("split_overrides.yaml")
+    if extra.exists():
+        cfg["overrides"] = {**(cfg.get("overrides") or {}), **(yaml.safe_load(extra.read_text()) or {})}
+    return cfg
 
 
 def _match(name: str | None, patterns: Sequence[str], ci: bool = False) -> bool:
@@ -73,9 +81,11 @@ def assign_splits(
       0. per-model `overrides` win; unscorable models (loader "unsupported*",
          excluded_archs) and merges without a common root -> "excluded"
          (their family is the model itself);
-      1. family first released after cutoff_date -> testB;
-      2. family whose majority of models is MoE / hybrid / recurrent -> testC;
-      3. family matches a val / calib / testA pattern -> that split;
+      1. family whose majority of models is MoE / hybrid / recurrent -> testC;
+      2. family matches a listed pattern -> that split; lists are checked in the order
+         calib, testS, testB, testA, train (first match wins);
+      3. family first released after cutoff_date -> testB (the cutoff is only a default for
+         families that no list names);
       4. families with >= train_min_models hub models -> train, else "excluded".
     Models of a testC-free family that are individually MoE/hybrid -> "excluded".
     """
@@ -107,13 +117,13 @@ def assign_splits(
     min_n = int(cfg.get("train_min_models", 3))
 
     def family_split(f: str, row) -> str:
-        if row["first"] is not None and str(row["first"]) > cutoff:
-            return "testB"
         if row["frac_special"] > 0.5:
             return "testC"
         for s in LISTED_SPLITS:
             if _match(f, cfg.get(s) or [], ci=True):
                 return s
+        if row["first"] is not None and str(row["first"]) > cutoff:
+            return "testB"
         return "train" if row["hub"] >= min_n else "excluded"
 
     fsplit = {f: family_split(f, r) for f, r in stats.iterrows()}

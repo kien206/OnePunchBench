@@ -6,7 +6,7 @@ import warnings
 from typing import Sequence
 
 import numpy as np
-from scipy.stats import ConstantInputWarning, spearmanr
+from scipy.stats import ConstantInputWarning, pearsonr, spearmanr
 
 
 def _2d(x) -> np.ndarray:
@@ -21,6 +21,20 @@ def _spearman(a: np.ndarray, b: np.ndarray) -> float:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ConstantInputWarning)
         return float(spearmanr(a[ok], b[ok]).statistic)
+
+
+def _pearson(a: np.ndarray, b: np.ndarray) -> float:
+    ok = np.isfinite(a) & np.isfinite(b)
+    if ok.sum() < 3 or np.ptp(a[ok]) == 0 or np.ptp(b[ok]) == 0:
+        return float("nan")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConstantInputWarning)
+        return float(pearsonr(a[ok], b[ok]).statistic)
+
+
+def pearson_per_benchmark(pred, true) -> np.ndarray:
+    p, t = _2d(pred), _2d(true)
+    return np.array([_pearson(p[:, k], t[:, k]) for k in range(t.shape[1])])
 
 
 def spearman_per_benchmark(pred, true) -> np.ndarray:
@@ -46,6 +60,13 @@ def rmse_per_benchmark(pred, true) -> np.ndarray:
     return 100.0 * np.sqrt(mse_per_benchmark(pred, true))
 
 
+def mae_per_benchmark(pred, true) -> np.ndarray:
+    """MAE in raw score points (scores in [0,1] -> x100)."""
+    p, t = _2d(pred), _2d(true)
+    with np.errstate(all="ignore"):
+        return 100.0 * np.nanmean(np.abs(p - t), axis=0)
+
+
 def within_family_spearman(pred, true, families: Sequence, min_size: int = 4) -> np.ndarray:
     """Spearman within each family with >= min_size models, averaged over families -> [K]."""
     p, t = _2d(pred), _2d(true)
@@ -69,8 +90,16 @@ def mean_spearman(pred, true, families=None) -> float:
     return _nanmean(spearman_per_benchmark(pred, true))
 
 
+def mean_pearson(pred, true, families=None) -> float:
+    return _nanmean(pearson_per_benchmark(pred, true))
+
+
 def mean_rmse(pred, true, families=None) -> float:
     return _nanmean(rmse_per_benchmark(pred, true))
+
+
+def mean_mae(pred, true, families=None) -> float:
+    return _nanmean(mae_per_benchmark(pred, true))
 
 
 def mean_within_spearman(pred, true, families, min_size: int = 4) -> float:
@@ -78,10 +107,13 @@ def mean_within_spearman(pred, true, families, min_size: int = 4) -> float:
 
 
 def summarize(pred, true, families: Sequence, benchmarks: Sequence[str], min_size: int = 4) -> dict[str, float]:
-    """Flat dict: `<metric>/<benchmark>` and `<metric>/mean` for spearman, rmse, mse, within_spearman."""
+    """Flat dict: `<metric>/<benchmark>` and `<metric>/mean` for spearman, pearson, rmse, mae, mse,
+    within_spearman (rmse and mae in score points, 0-100)."""
     per = {
         "spearman": spearman_per_benchmark(pred, true),
+        "pearson": pearson_per_benchmark(pred, true),
         "rmse": rmse_per_benchmark(pred, true),
+        "mae": mae_per_benchmark(pred, true),
         "mse": mse_per_benchmark(pred, true),
         "within_spearman": within_family_spearman(pred, true, families, min_size),
     }
@@ -91,3 +123,10 @@ def summarize(pred, true, families: Sequence, benchmarks: Sequence[str], min_siz
             out[f"{name}/{b}"] = float(v)
         out[f"{name}/mean"] = _nanmean(vals)
     return out
+
+
+def split_metrics(pred, true, sigma) -> dict[str, float]:
+    """Headline scalars of one split: loss (search units), mae, rmse (score points), spearman, pearson."""
+    return {"loss": standardized_mse(pred, true, sigma), "mae": mean_mae(pred, true),
+            "rmse": mean_rmse(pred, true), "spearman": mean_spearman(pred, true),
+            "pearson": mean_pearson(pred, true)}

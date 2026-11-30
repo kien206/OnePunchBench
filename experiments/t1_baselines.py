@@ -1,4 +1,4 @@
-"""T1: does a fixed prompt say more than model size? (initial_plan.md, Gate 1)
+"""T1: does a fixed prompt say more than model size? (docs/initial_plan.md, Gate 1)
 
 Leave-one-family-out ridge on fixed-prompt baselines, scored with the same readout:
   1. log parameter count alone            4. random bytes / random tokens (d)
@@ -7,7 +7,7 @@ Leave-one-family-out ridge on fixed-prompt baselines, scored with the same reado
 lambda0 is chosen by family-grouped CV inside each LOFO fold (nested, no leakage).
 
   python experiments/t1_baselines.py                     # smoke pool, d=16
-  python experiments/t1_baselines.py pool=tier_s +exp.splits=[train,val] logger.mode=offline
+  python experiments/t1_baselines.py pool=tier_s +exp.splits=[train] logger.mode=offline
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from omegaconf import DictConfig
 from onepunch.data.benchmarks import noise_ceiling_rmse
 from onepunch.episodes import fit_predict, select_lambda0, standardize_scales
 from onepunch.eval.bootstrap import family_bootstrap
-from onepunch.eval.metrics import mean_rmse, mean_spearman, mean_within_spearman, summarize
+from onepunch.eval.metrics import mean_mae, mean_pearson, mean_rmse, mean_spearman, mean_within_spearman, summarize
 from onepunch.features import FeatureExtractor, chunk_features
 from onepunch.readout import RidgeReadout, lambda0_grid
 from onepunch.search import BestOfN
@@ -34,7 +34,7 @@ from onepunch.utils.experiment import load_population, load_prompt, start_run
 log = logging.getLogger(__name__)
 
 EXP_DEFAULTS = {
-    "splits": None,                  # e.g. [train, val]; None = every model of the pool
+    "splits": None,                  # e.g. [train]; None = every model of the pool
     "random_length_bytes": 2048,
     "random_tokenizer": "Qwen/Qwen2.5-0.5B",
     "n_boot": 1000,
@@ -105,12 +105,14 @@ def main(cfg: DictConfig) -> None:
         preds[name] = pred
         summ = summarize(pred, pop.S, pop.families, pop.benchmarks)
         row = {"baseline": name, "dim": Phi.shape[1], "lambda0_median": float(np.median(lams)), **summ}
-        for key, fn in (("spearman", mean_spearman), ("rmse", mean_rmse), ("within_spearman", mean_within_spearman)):
+        for key, fn in (("spearman", mean_spearman), ("pearson", mean_pearson), ("rmse", mean_rmse),
+                        ("mae", mean_mae), ("within_spearman", mean_within_spearman)):
             pt, lo, hi = family_bootstrap(fn, pred, pop.S, pop.families, n_boot=exp["n_boot"], rng=run.rng)
             row.update({f"{key}/mean_ci_lo": lo, f"{key}/mean_ci_hi": hi})
         rows.append(row)
-        log.info("%-28s spearman=%.3f [%.3f, %.3f]  rmse=%.2f", name, row["spearman/mean"],
-                 row["spearman/mean_ci_lo"], row["spearman/mean_ci_hi"], row["rmse/mean"])
+        log.info("%-28s spearman=%.3f [%.3f, %.3f]  pearson=%.3f  mae=%.2f  rmse=%.2f", name, row["spearman/mean"],
+                 row["spearman/mean_ci_lo"], row["spearman/mean_ci_hi"], row["pearson/mean"], row["mae/mean"],
+                 row["rmse/mean"])
 
     # Gate 1: paired family bootstrap of (passage_d - log_params) mean Spearman
     a, b = preds[f"passage_d{d}"], preds["log_params"]
@@ -134,7 +136,7 @@ def main(cfg: DictConfig) -> None:
     run.logger.summary(gate | {"n_models": len(pop), "n_families": len(set(pop.families))})
     run.logger.finish()
     print(table[["baseline", "dim", "spearman/mean", "spearman/mean_ci_lo", "spearman/mean_ci_hi",
-                 "rmse/mean", "within_spearman/mean"]].to_string(index=False))
+                 "pearson/mean", "mae/mean", "rmse/mean", "within_spearman/mean"]].to_string(index=False))
     print(json.dumps(gate, indent=1))
 
 

@@ -32,6 +32,11 @@ class Population:
     S: np.ndarray            # [N, K] raw scores in [0, 1]
     benchmarks: list[str]
     n_items: np.ndarray      # [K]
+    surrogate_groups: np.ndarray | None = None  # [N] str, "" = no surrogate group (registry column)
+
+    def __post_init__(self) -> None:
+        if self.surrogate_groups is None:
+            self.surrogate_groups = np.full(len(self.specs), "", dtype=object)
 
     def __len__(self) -> int:
         return len(self.specs)
@@ -43,7 +48,8 @@ class Population:
     def subset(self, mask: np.ndarray) -> "Population":
         idx = np.flatnonzero(mask)
         return Population([self.specs[i] for i in idx], self.families[idx], self.tokenizers[idx],
-                          self.splits[idx], self.params_b[idx], self.S[idx], self.benchmarks, self.n_items)
+                          self.splits[idx], self.params_b[idx], self.S[idx], self.benchmarks, self.n_items,
+                          self.surrogate_groups[idx])
 
     def where(self, splits: Sequence[str]) -> "Population":
         return self.subset(np.isin(self.splits, list(splits)))
@@ -72,6 +78,7 @@ def load_population(cfg: DictConfig, splits: Sequence[str] | None = None) -> Pop
         specs=reg.specs(), families=df["family"].astype(str).to_numpy(), tokenizers=np.asarray(tok),
         splits=df["split"].astype(str).to_numpy(), params_b=df["params_b"].astype(float).to_numpy(),
         S=S, benchmarks=names, n_items=np.array([benches[b].n_items for b in names], dtype=float),
+        surrogate_groups=np.array([g if isinstance(g, str) else "" for g in df["surrogate_group"]], dtype=object),
     )
     return pop.subset(keep)
 

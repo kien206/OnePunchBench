@@ -1,6 +1,8 @@
+import numpy as np
+import pytest
 import torch
 
-from onepunch.episodes import episode_loss, episode_losses, validation_loss
+from onepunch.episodes import benchmark_weights, episode_loss, episode_losses, fit_predict, lofo_loss
 from onepunch.readout import RidgeReadout
 from onepunch.types import Episode
 
@@ -63,19 +65,48 @@ def test_multi_prompt_matches_loop_and_shapes():
         assert torch.allclose(batched[p], episode_loss(Phi[:, p], S, eps, r, sigma), atol=1e-12)
 
 
-def test_validation_loss_matches_manual():
-    g = torch.Generator().manual_seed(4)
-    Ptr, Pm = torch.randn(12, 4, generator=g, dtype=DT), torch.randn(5, 4, generator=g, dtype=DT)
-    Str, Sm = torch.rand(12, 2, generator=g, dtype=DT), torch.rand(5, 2, generator=g, dtype=DT)
-    sigma = Str.std(0)
-    r = RidgeReadout(0.1)
-    got = validation_loss(Ptr, Str, Pm, Sm, r, sigma)
-    mu_f, mu_s = Ptr.mean(0), Str.mean(0)
-    W = r.fit(Ptr - mu_f, (Str - mu_s) / sigma).W
-    want = ((((Pm - mu_f) @ W) - (Sm - mu_s) / sigma) ** 2).mean()
-    assert torch.allclose(got, want)
+def test_benchmark_weights():
+    g = np.random.default_rng(0)
+    S = np.stack([g.uniform(0.1, 0.9, 200), 0.26 + g.normal(0, 0.0127, 200), np.full(200, 0.5)], axis=1)
+    n = [1000, 1192, 1000]
+    w = benchmark_weights(S, n)
+    assert w[0] > 0.95 and w[1] < 0.3 and w[2] == 1.0  # signal, pure sampling noise, constant column
+    assert (benchmark_weights(S, n, None) == 1).all()
+    noise = (S[:, 0] * (1 - S[:, 0]) / 1000).mean()
+    assert np.isclose(w[0], 1 - noise / S[:, 0].var())
+    with pytest.raises(ValueError):
+        benchmark_weights(S, n, "other")
+    with pytest.raises(ValueError):
+        benchmark_weights(S[:, 1:2], [10])  # only noise: no weight left
 
 
+def test_weighted_loss_and_gradient():
+    Phi, S, ep = _problem(d=3)
+    sigma, w, r = S.std(0), np.array([1.0, 0.25, 0.0]), RidgeReadout(0.2)
+    i, o = torch.as_tensor(ep.in_idx), torch.as_tensor(ep.out_idx)
+    pred = fit_predict(Phi[i], S[i], Phi[o], r, sigma)
+    want = (((pred - S[o]) / sigma) ** 2 * torch.tensor(w)).sum() / (len(o) * w.sum())
+    assert torch.isclose(episode_loss(Phi, S, [ep], r, sigma, weights=w), want)
+    equal = episode_loss(Phi, S, [ep], r, sigma, weights=np.full(3, 0.5))
+    assert torch.isclose(equal, episode_loss(Phi, S, [ep], r, sigma))  # equal weights = unweighted
+    P = Phi.clone().requires_grad_(True)
+    assert torch.autograd.gradcheck(lambda q: episode_loss(q, S, [ep], r, sigma, weights=w), (P,), eps=1e-6, atol=1e-6)
+    many = episode_loss(torch.stack([Phi, 2 * Phi], 1), S, [ep], r, sigma, weights=w)
+    assert torch.isclose(many[0], want)
+
+
+def test_lofo_loss_matches_manual():
+    g = torch.Generator().manual_seed(5)
+    Phi, S = torch.randn(12, 4, generator=g, dtype=DT), torch.rand(12, 3, generator=g, dtype=DT)
+    fam = np.array(["a"] * 5 + ["b"] * 4 + ["c"] * 3)
+    r, sigma, w = RidgeReadout(0.1), S.std(0, unbiased=False), np.array([1.0, 0.5, 0.2])
+    tot = 0.0
+    for f in "abc":
+        te, tr = torch.as_tensor(fam == f), torch.as_tensor(fam != f)
+        mu, ms = Phi[tr].mean(0), S[tr].mean(0)
+        pred = ms + r.fit(Phi[tr] - mu, (S[tr] - ms) / sigma).predict(Phi[te] - mu) * sigma
+        tot += float((((pred - S[te]) / sigma) ** 2 * torch.tensor(w)).sum())
+    assert np.isclose(lofo_loss(Phi, S, fam, r, sigma, weights=w), tot / (12 * w.sum()))
 def test_cv_selects_sensible_lambda(population):
     import numpy as np
     from onepunch.episodes import select_lambda0

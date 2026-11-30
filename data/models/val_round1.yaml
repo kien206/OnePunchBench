@@ -1,4 +1,5 @@
-# Validation models for the tier_s search (early stopping / best-prompt selection only).
+# Validation models of the stage-1 runs (historical name: there is no validation set any more, 2026-11-29).
+# Now: the DeepSeek-R1-Distill 1.5B models are train, phi3 and granite3 are testS (data/splits.yaml).
 # 3 families with 3 different tokenizers; up to 3.8B (no unused archive family <= 2B has enough models).
 models:
   # deepseek-ai/deepseek-r1-distill-qwen-1.5b (Qwen tokenizer, reasoning distill)

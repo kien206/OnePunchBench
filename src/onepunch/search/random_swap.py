@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from onepunch.search.constraints import allowed_token_ids, decode, encode, load_tokenizer, roundtrip_ok
+from onepunch.search.constraints import allowed_token_ids, encode, load_tokenizer, swap_to_prompt
 from onepunch.types import SearchState
 
 
@@ -45,11 +45,8 @@ class RandomSwap:
                 break
             new = list(ids)
             new[int(rng.integers(len(ids)))] = int(rng.choice(self.allowed_ids))
-            try:
-                p = decode(tok, new).encode("utf-8")
-            except UnicodeEncodeError:
-                continue
-            if p in seen or not roundtrip_ok(tok, new, p):
+            p = swap_to_prompt(tok, new)
+            if p is None or p in seen:
                 continue
             seen.add(p)
             out.append(p)

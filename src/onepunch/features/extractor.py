@@ -16,7 +16,7 @@ from onepunch.types import LogprobBackend, ModelSpec, TokenLogprobs
 
 log = logging.getLogger(__name__)
 
-_NOT_BACKEND_KEYS = {"_target_", "_partial_", "pool_ram_gb", "pin_memory", "dtype"}
+_NOT_BACKEND_KEYS = {"_target_", "_partial_", "pool_ram_gb", "pin_memory", "compact_host", "dtype"}
 
 
 class FeatureExtractor:
@@ -65,7 +65,8 @@ class FeatureExtractor:
             kwargs = {k: v for k, v in dict(b).items() if k not in _NOT_BACKEND_KEYS and k != "device"}
             backend_cls = get_class(b._target_) if "_target_" in b else None
             pool = ModelPool(b.get("pool_ram_gb", 0) or 0, b.get("device", "cuda"), backend_cls=backend_cls,
-                             pin_memory=bool(b.get("pin_memory", False)), **kwargs)
+                             pin_memory=bool(b.get("pin_memory", False)),
+                             compact_host=bool(b.get("compact_host", True)), **kwargs)
             cache = LogprobCache(cfg.paths.cache, persist=bool(f.get("persist", True)))
         prefix = str(f.get("prefix", "\n")).encode()
         return cls(f.d, cache, pool=pool, prefix=prefix, l_chunk=int(f.get("l_chunk", 0)),
@@ -110,6 +111,41 @@ class FeatureExtractor:
                 self._compute(spec, todo)
             out.append([self.cache.get(spec, p, self.prefix) for p in prompts])
         return out  # type: ignore[return-value]
+
+    def token_gradient(self, models: Sequence[ModelSpec], prompt: bytes, G: np.ndarray,
+                       amp_dtype: str | None = None) -> tuple[list[int], Any]:
+        """Surrogate hypergradient: sum over `models` (one tokenizer) of d<G[m], f(m, p)>/dX.
+
+        G [len(models), d] holds d(loss)/d f(m, p). Returns (tok(p), grad [n, V] torch, on the GPU).
+        """
+        self._check([prompt])
+        G = np.asarray(G, dtype=np.float64).reshape(len(models), self.d)
+        ids0: list[int] | None = None
+        total = None
+        for m, g in zip(models, G):
+            spec = self._spec(m)
+            t0 = time.time()
+            backend = self.pool.acquire(spec) if self.pool is not None else self.backend_factory(spec)  # type: ignore[misc]
+            try:
+                if not hasattr(backend, "prompt_gradient"):
+                    raise TypeError(f"{type(backend).__name__} gives no token gradients")
+                ids, grad = backend.prompt_gradient(prompt, self.prefix, g, self.d, amp_dtype)
+            finally:
+                if self.pool is not None:
+                    self.pool.release(spec)
+                else:
+                    backend.close()
+            if ids0 is None:
+                ids0, total = ids, grad
+            elif ids != ids0:
+                raise ValueError(f"{spec.model_id} tokenizes the prompt differently from the rest of its group")
+            else:
+                v = min(total.shape[1], grad.shape[1])  # embedding matrices may be padded differently
+                total = total[:, :v] + grad[:, :v]
+            log.info("token gradient with %s in %.1fs", spec.model_id, time.time() - t0)
+        if ids0 is None:
+            raise ValueError("token_gradient needs at least one model")
+        return ids0, total
 
     def features(self, models: Sequence[ModelSpec], prompts: Sequence[bytes]) -> np.ndarray:
         """Phi [N_models, N_prompts, d] float64."""

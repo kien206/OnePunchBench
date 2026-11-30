@@ -22,10 +22,10 @@ The knobs that play the role of "optimizer, learning rate, epochs, early stoppin
 
 | What you'd call it | Where | Keys |
 | --- | --- | --- |
-| Optimizer (prompt search algorithm) | `search/*.yaml` → `optimizer` | `_target_` picks the class. `random_swap`: `n_candidates`, `allowed` tokens, surrogate `tokenizer`. `best_of_n`: `generator`, `length_bytes`, `n_candidates`. Future GCG adds `top_k` and the surrogate groups |
+| Optimizer (prompt search algorithm) | `search/*.yaml` → `optimizer` | `_target_` picks the class. `random_swap`: `n_candidates`, `allowed` tokens, surrogate `tokenizer`. `best_of_n`: `generator`, `length_bytes`, `n_candidates`. `gcg`: `n_candidates`, `top_k`, `n_replace`, `allowed`, plus `search.surrogate` (`groups` that give gradients, `rotate_every`) |
 | "Step size" | `search.optimizer` | Candidates per step (`n_candidates`). Each candidate is a single-token swap, so steps are small by design |
 | Epochs / iterations | `search.loop` | `steps` |
-| Early stopping | `search.loop` | `val_every` (check the validation loss every N steps) and `patience` (stop after N checks without improvement) |
+| Early stopping | `search.loop` | `select_every` (check the selection loss, i.e. leave-one-family-out error on train, every N steps) and `patience` (stop after N checks without improvement) |
 | Batch / minibatch | `episodes/*.yaml` | `n_episodes` per step, `n_in`/`n_out` models per episode, `step_families` × `step_models_per_family` models loaded per step, `redraw_pool_every` |
 | Regularization | `readout/ridge.yaml` | `lambda0` (λ = λ0·N) and the `cv.lambda0_grid` searched when `train.cv_lambda0=true` |
 | Model size / capacity | `features/*.yaml` | `d` (chunks = features), `l_chunk` (bytes per chunk, so \|p\| ≥ d·l_chunk) |
@@ -51,12 +51,12 @@ Select it with `python train.py readout=mlp readout.lr=3e-4`. Each file holds th
 
 | Group | Files | Built by | Contents |
 | --- | --- | --- | --- |
-| `backend/` | `hf.yaml` | `FeatureExtractor.from_cfg` | Model loading. `dtype` defaults to **float32**: E0 showed bf16 features depend on batch composition. Also `batch_size`, `attn_implementation`, and `pool_ram_gb` (pinned host RAM for the model cache) |
+| `backend/` | `hf.yaml` | `FeatureExtractor.from_cfg` | Model loading. `dtype` defaults to **float32**: E0 showed bf16 features depend on batch composition. Also `batch_size`, `attn_implementation`, and `pool_ram_gb` (host RAM for the model cache; pinned only with `pin_memory: true`) |
 | `features/` | `chunk1`, `chunk16`, `chunk64`, `log_params` | `onepunch.features.build_feature_source` | **The feature map** `f(M, p)`: `_target_` picks the class (see "Feature maps" below), and the other keys are its settings. For chunk*: `d`, `l_chunk`, prefix `p0`, `persist` |
 | `readout/` | `ridge.yaml` | `onepunch.readout.build_readout` | Readout class plus its hyperparameters. `cv` is used only for λ0 selection |
-| `episodes/` | `default.yaml` | `EpisodeSampler.from_cfg`, `build_step_pool_cfg` | Inner/outer sizes, per-family cap, ρ (tokenizer-disjoint fraction), episodes per step, step model pool, σ-standardization |
-| `search/` | `none`, `random_swap`, `best_of_n` | `onepunch.search.build_optimizer` | `optimizer` (null = no search; train only the readout on the initial prompt), `loop`, `constraints` |
-| `pool/` | `smoke`, `tier_s`, `tier_r` | `onepunch.data.select_pool` | **Which models are loaded**, nothing else: `model_list` (file(s) in `data/models/`), `model_ids` (inline) and `where` (conditions on registry columns, i.e. `Registry.filter` arguments such as `max_params_b`, `on_hub`, `max_per_family`). Unknown keys are an error |
+| `episodes/` | `default.yaml` | `EpisodeSampler.from_cfg`, `build_step_pool_cfg` | Inner/outer sizes, per-family cap, ρ (tokenizer-disjoint fraction), episodes per step, step model pool, σ-standardization, `benchmark_weights` (`noise` = weight 1 − sampling-noise share per benchmark in the search loss, `null` = equal) |
+| `search/` | `none`, `random_swap`, `best_of_n`, `gcg` | `onepunch.search.build_optimizer` | `optimizer` (null = no search; train only the readout on the initial prompt), `loop`, `constraints` |
+| `pool/` | `smoke`, `tier_s`, `tier_s2`, `tier_r` | `onepunch.data.select_pool` | **Which models are loaded**, nothing else: `model_list` (file(s) in `data/models/`), `model_ids` (inline) and `where` (conditions on registry columns, i.e. `Registry.filter` arguments such as `max_params_b`, `on_hub`, `max_per_family`). Unknown keys are an error |
 | `logger/` | `wandb.yaml` | `onepunch.utils.wandb_logger.Logger` | `project`, `entity`, `group`, `tags`, and `mode`: `online`, `offline` or `disabled` |
 
 ## Models, splits and roles: how a run decides what to use
@@ -64,19 +64,19 @@ Select it with `python train.py readout=mlp readout.lr=3e-4`. Each file holds th
 Three things, each in one place:
 
 1. **Pool** (`pool/*.yaml`): which models are loaded at all.
-2. **Split** of each model (column of `data/registry/registry.parquet`): assigned once per *family* by `scripts/assign_splits.py`, using the rules in `data/splits.yaml`:
+2. **Split** of each model (column of `data/registry/registry.json`): assigned once per *family* by `scripts/assign_splits.py`, using the rules in `data/splits.yaml`:
 
    | Split | Meaning |
    | --- | --- |
-   | `train` | Archive families: search episodes and the final readout |
-   | `val` | Archive families: early stopping and choosing the best prompt only |
+   | `train` | Search episodes, prompt selection (leave-one-family-out error) and the final readout |
    | `calib` | Archive families: error bars only |
    | `testA` | Held-out archive families of the same era |
-   | `testB` | Families released after the leaderboard closed (2025-03-13). They need our own lm-eval scores, so this split is **empty in stage 1** |
+   | `testB` | Families released after the leaderboard closed (2025-03-13) and families listed as testB in `data/splits.yaml`. They need our own lm-eval scores, so only pools with stage 2 models (`tier_s2`) have them |
    | `testC` | Held-out architectures (MoE, hybrid, recurrent) |
+   | `testS` | Families of larger models (2.5B and up; larger than every train model of `tier_s` / `tier_s2`): size extrapolation. Shows whether the method only learns model size; compare with `log_params` |
    | `excluded` | Unusable: mixed-root merges, unsupported architectures, families with fewer than 3 models |
 
-3. **Roles** (`roles:` in `config.yaml`): which splits of the pool train, validate and evaluate. Example: `roles.eval=[testA]`.
+3. **Roles** (`roles:` in `config.yaml`): which splits of the pool train and evaluate. Example: `roles.eval=[testA]`.
 
 Models without a score on every benchmark in `scores.benchmarks` are dropped. To see the result for any config before running it:
 
@@ -89,14 +89,14 @@ python scripts/describe_run.py pool=tier_s --models   # ... and every model id
 
 - **`scores`**: what is predicted.
   - `benchmarks`: the six OLL v2 benchmarks; keys of `data/benchmarks.yaml`.
-  - `sources: [archive]`: ground truth only from the Open LLM Leaderboard archive (stage 1).
+  - `sources: [archive, ours]`: leaderboard archive scores, then our lm-eval scores. The first source that has a value wins. Use `[archive]` for stage 1 runs.
   - `protocol_version`: scores from different evaluation protocols are never mixed.
 - **`roles`**: see above.
 - **`train`**: `init_prompt`, `cv_lambda0`, `n_boot`, `baselines` (`[mean, log_params]`: prompt-free reference
   metrics written to `metrics.json` as `baseline/<name>/...` and printed by `scripts/report_metrics.py`; `[]` = off).
 - **`predict`**: `artifact` (required), plus `model_ids` (any HF ids) or `splits` of the pool.
 - **`paths`**: data locations. Override the root with `ONEPUNCH_ROOT`.
-- Experiment scripts add their own options under `exp` (see each script's `EXP_DEFAULTS`). Set them with a leading `+`, e.g. `+exp.splits=[train,val]`.
+- Experiment scripts add their own options under `exp` (see each script's `EXP_DEFAULTS`). Set them with a leading `+`, e.g. `+exp.splits=[train]`.
 
 ## Feature maps
 

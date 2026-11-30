@@ -27,6 +27,9 @@ def test_mean_baseline_on_train_is_one(population):
     assert np.isclose(out["baseline/mean/train/loss"], 1.0)  # standardized by the train sigma itself
     assert np.isnan(out["baseline/mean/train/spearman"])     # constant prediction has no ranking
     assert out["baseline/mean/train/lofo_loss"] > 1.0       # held-out families sit away from the others' mean
+    assert np.isnan(out["baseline/mean/train/pearson"]) and out["baseline/mean/train/mae"] > 0
+    assert {"loss", "mae", "rmse", "spearman", "pearson"} <= {k.split("/")[3] for k in out
+                                                              if k.startswith("baseline/mean/train_lofo/")}
 
 
 def test_log_params_baseline_recovers_size_law():
@@ -34,6 +37,8 @@ def test_log_params_baseline_recovers_size_law():
     out = baseline_metrics(["mean", "log_params"], tr, {"testA": te}, lambda: RidgeReadout(0.1), GRID)
     assert out["baseline/log_params/testA/loss"] < 0.01 < out["baseline/mean/testA/loss"]
     assert out["baseline/log_params/testA/spearman"] > 0.99
+    assert out["baseline/log_params/testA/pearson"] > 0.99 and out["baseline/log_params/testA/mae"] < 0.5
+    assert out["baseline/log_params/train_lofo/pearson"] > 0.99
     assert out["baseline/log_params/train/lofo_loss"] < out["baseline/mean/train/lofo_loss"]
 
 

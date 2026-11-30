@@ -185,6 +185,18 @@ class HFBackend:
                 )
         return out  # type: ignore[return-value]
 
+    def prompt_gradient(self, prompt: bytes, prefix: bytes, g: np.ndarray, d: int,
+                        amp_dtype: str | None = None) -> tuple[list[int], torch.Tensor]:
+        """(tok(p), d<g, f(M, p)>/dX [n, V_emb]) for chunk features with d chunks (GCG gradient)."""
+        from onepunch.features.gradients import prompt_token_grad, token_coefficients
+
+        if self.model is None:
+            raise RuntimeError("backend is closed")
+        ids, spans = self._spans.encode_with_spans(prompt)
+        coef = token_coefficients(spans, len(prompt), d, g)
+        grad, _ = prompt_token_grad(self.model, self.context_ids(prefix), ids, coef, amp_dtype, self.fp32_head)
+        return ids, grad
+
     def close(self) -> None:
         """Drop the model reference and free cached GPU memory (a pool keeps its own reference)."""
         self.model = None

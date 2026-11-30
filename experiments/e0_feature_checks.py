@@ -1,4 +1,4 @@
-"""E0 feature checks (initial_plan.md, E0 row): are the chunk features deterministic enough?
+"""E0 feature checks (docs/initial_plan.md, E0 row): are the chunk features deterministic enough?
 
 For every pool model and dtype, the generic passage is scored four ways:
   run A (batch 1), run B (batch 1 again), run C (batch 4, mixed with other prompts),

@@ -37,6 +37,15 @@ def roundtrip_ok(tokenizer: Any, ids: Sequence[int], p: bytes) -> bool:
     return encode(tokenizer, text) == list(ids)
 
 
+def swap_to_prompt(tokenizer: Any, ids: Sequence[int]) -> bytes | None:
+    """detok(ids) as bytes if it round-trips (tok(detok(ids)) == ids), else None."""
+    try:
+        p = decode(tokenizer, ids).encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return p if roundtrip_ok(tokenizer, ids, p) else None
+
+
 def allowed_token_ids(tokenizer: Any, mode: str = "printable_ascii") -> np.ndarray:
     """Token ids that are not special and decode to complete UTF-8 text.
 

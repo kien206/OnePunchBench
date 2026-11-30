@@ -1,8 +1,10 @@
-"""Model registry: one row per (model_id, revision), stored as parquet."""
+"""Model registry: one row per (model_id, revision), stored as JSON (main format) or parquet."""
 
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -42,6 +44,40 @@ def _coerce(df: pd.DataFrame) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
+REGISTRY_SCHEMA = "onepunch.registry/1"
+
+
+def _py(v: Any) -> Any:
+    """JSON-safe scalar: NaN / pd.NA / None -> None, numpy and pandas scalars -> Python."""
+    if v is None or v is pd.NA:
+        return None
+    if isinstance(v, (bool, np.bool_)):
+        return bool(v)
+    if isinstance(v, (int, np.integer)):
+        return int(v)
+    if isinstance(v, (float, np.floating)):
+        return None if v != v else float(v)
+    return v
+
+
+def atomic_write(path: str | Path, write) -> None:
+    """Call write(tmp_path), then os.replace(tmp, path). No half-written file is ever visible."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        write(tmp)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def write_json_atomic(path: str | Path, obj: Any) -> None:
+    """Deterministic JSON (callers insert keys in the wanted order); atomic."""
+    text = json.dumps(obj, indent=1, ensure_ascii=False, allow_nan=False) + "\n"
+    atomic_write(path, lambda t: t.write_text(text, encoding="utf-8"))
+
+
 def _as_list(x) -> list | None:
     if x is None:
         return None
@@ -59,11 +95,31 @@ class Registry:
     # ---- io ----
     @classmethod
     def load(cls, path: str | Path) -> "Registry":
-        return cls(pd.read_parquet(path))
+        path = Path(path)
+        if path.suffix == ".json":
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if doc.get("schema") != REGISTRY_SCHEMA:
+                raise ValueError(f"{path}: unexpected schema {doc.get('schema')!r}")
+            rows = doc["models"]
+            return cls(pd.DataFrame({c: [r[c] for r in rows] for c in REGISTRY_COLUMNS}))
+        if path.suffix == ".parquet":
+            return cls(pd.read_parquet(path))
+        raise ValueError(f"unsupported registry format {path.suffix!r} (use .json or .parquet)")
 
     def save(self, path: str | Path) -> None:
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.df.to_parquet(path, index=False)
+        """Atomic. .json: rows sorted by (model_id, revision), deterministic bytes; .parquet: as is."""
+        path = Path(path)
+        if path.suffix == ".json":
+            df = self.df.sort_values(KEY, kind="stable")
+            cols = {c: df[c].tolist() for c in REGISTRY_COLUMNS}
+            cols["parents"] = [list(p) for p in cols["parents"]]
+            rows = [{c: (v[i] if c == "parents" else _py(v[i])) for c, v in cols.items()}
+                    for i in range(len(df))]
+            write_json_atomic(path, {"schema": REGISTRY_SCHEMA, "models": rows})
+        elif path.suffix == ".parquet":
+            atomic_write(path, lambda t: self.df.to_parquet(t, index=False))
+        else:
+            raise ValueError(f"unsupported registry format {path.suffix!r} (use .json or .parquet)")
 
     def __len__(self) -> int:
         return len(self.df)
@@ -221,7 +277,7 @@ def select_pool(registry: Registry, pool_cfg: Mapping[str, Any], root: str | Pat
       where       conditions on registry columns = keyword arguments of Registry.filter
                   (tier, max_params_b, on_hub, families, max_per_family, ...)
       description free text
-    Which of these models train / validate / evaluate is NOT decided here (see `roles` in config.yaml).
+    Which of these models train / evaluate is NOT decided here (see `roles` in config.yaml).
     """
     try:
         from omegaconf import DictConfig, OmegaConf

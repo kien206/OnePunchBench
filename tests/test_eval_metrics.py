@@ -1,5 +1,5 @@
 import numpy as np
-from scipy.stats import spearmanr
+from scipy.stats import pearsonr, spearmanr
 
 from onepunch.eval import (family_bootstrap, mean_spearman, mean_within_spearman, summarize,
                            spearman_per_benchmark)
@@ -21,6 +21,8 @@ def test_metrics_vs_scipy():
         assert np.isclose(out[f"spearman/{name}"], spearmanr(pred[:, k], true[:, k]).statistic)
         assert np.isclose(out[f"mse/{name}"], np.mean((pred[:, k] - true[:, k]) ** 2))
         assert np.isclose(out[f"rmse/{name}"], 100 * np.sqrt(np.mean((pred[:, k] - true[:, k]) ** 2)))
+        assert np.isclose(out[f"pearson/{name}"], pearsonr(pred[:, k], true[:, k]).statistic)
+        assert np.isclose(out[f"mae/{name}"], 100 * np.mean(np.abs(pred[:, k] - true[:, k])))
         w = [spearmanr(pred[fam == f, k], true[fam == f, k]).statistic for f in sorted(set(fam))]
         assert np.isclose(out[f"within_spearman/{name}"], np.mean(w))
     assert np.isclose(out["spearman/mean"], np.mean([out[f"spearman/{n}"] for n in b]))
@@ -35,6 +37,8 @@ def test_within_family_min_size_and_nan_safety():
     pred2[:, 1] = 1.0  # constant prediction -> NaN spearman, other benchmarks unaffected
     out = summarize(pred2, true2, fam, list("abc"))
     assert np.isnan(out["spearman/b"]) and np.isfinite(out["spearman/a"]) and np.isfinite(out["spearman/mean"])
+    assert np.isnan(out["pearson/b"]) and np.isfinite(out["pearson/a"]) and np.isfinite(out["pearson/mean"])
+    assert np.isclose(out["mae/a"], 100 * np.nanmean(np.abs(pred2[:, 0] - true2[:, 0])))
     assert np.isclose(out["mse/a"], np.nanmean((pred2[:, 0] - true2[:, 0]) ** 2))
 
 

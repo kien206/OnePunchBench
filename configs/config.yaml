@@ -15,11 +15,11 @@ device: cuda
 
 # ---------------------------------------------------------------------------------------------
 # WHAT is predicted: benchmarks and where their ground-truth scores come from.
-# Stage 1 = Open LLM Leaderboard v2 only (scripts/pull_open_llm_leaderboard.py fills the score table).
+# archive scores: scripts/pull_open_llm_leaderboard.py; our lm-eval scores (stage 2): scripts/add_model.py.
 scores:
   benchmarks: [ifeval, bbh, math_lvl5, gpqa, musr, mmlu_pro]   # keys of data/benchmarks.yaml
-  sources: [archive]        # archive = OLL v2 leaderboard. Add "ours" (lm-eval runs) only after Gate 0:
-                            # [ours, archive] = prefer our score, fall back to the archive
+  sources: [archive, ours]  # archive = OLL v2 leaderboard, ours = lm-eval runs (Gate 0 passed 2026-11-25).
+                            # The first source wins; [ours, archive] = prefer our score
   protocol_version: oll_v2  # never mix scores from different evaluation protocols
 
 # ---------------------------------------------------------------------------------------------
@@ -27,18 +27,20 @@ scores:
 # (rules in data/splits.yaml). The pool (configs/pool/*.yaml) says which models are loaded;
 # `roles` says which splits of the pool are used for what. Models without all benchmark scores
 # are dropped.
-#   train     archive families: search episodes + final readout
-#   val       archive families: early stopping / choosing the best prompt only
-#   calib     archive families: error bars only (+ an unseen tokenizer)
+#   train     search episodes + final readout. The prompt is selected by leave-one-family-out error
+#             on these models (there is no validation set)
+#   calib     error bars only (+ an unseen tokenizer)
 #   testA     held-out archive families of the same era
-#   testB     families released after the leaderboard closed (2025-03-13); needs stage-2 scores,
-#             so it is empty in stage 1
+#   testB     families released after the leaderboard closed (2025-03-13); needs stage-2 scores
+#             (source ours), so only tier_s2 has it
 #   testC     held-out architectures (MoE, hybrid, recurrent)
+#   testS     families of larger models (2.5B and up; larger than every train model of tier_s / tier_s2):
+#             size extrapolation. A prompt
+#             that is no better than log_params here only learned model size
 #   excluded  unusable (mixed-root merges, unsupported architectures, families < 3 models)
 roles:
   train: [train]
-  val: [val]                    # [] -> pick the best prompt by the training (episode) loss
-  eval: [testA, testB, testC, calib]    # scored once at the end of train.py
+  eval: [testA, testB, testC, testS, calib]    # scored once at the end of train.py
 
 # ---------------------------------------------------------------------------------------------
 # train.py: prompt search (configs/search) + final readout (configs/readout) -> <run>/artifact/
@@ -57,8 +59,8 @@ predict:
 paths:
   root: ${oc.env:ONEPUNCH_ROOT,.}
   data: ${paths.root}/data
-  registry: ${paths.data}/registry/registry.parquet
-  scores: ${paths.data}/scores/scores.parquet
+  registry: ${paths.data}/registry/registry.json
+  scores: ${paths.data}/scores/scores.json
   benchmarks: ${paths.data}/benchmarks.yaml
   prompts: ${paths.data}/prompts
   cache: ${paths.data}/cache

@@ -1,15 +1,18 @@
-"""Long-format score table (data/scores/scores.parquet)."""
+"""Long-format score table (data/scores/scores.json, or parquet)."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Sequence
 
 import numpy as np
 import pandas as pd
 
+from onepunch.data.registry import _py, atomic_write, write_json_atomic
 from onepunch.types import SCORE_COLUMNS
 
+SCORES_SCHEMA = "onepunch.scores/1"
 KEY = ["model_id", "revision", "benchmark", "source"]
 SOURCES = ("archive", "ours")
 
@@ -41,11 +44,52 @@ class ScoreTable:
     # ---- io ----
     @classmethod
     def load(cls, path: str | Path) -> "ScoreTable":
-        return cls(pd.read_parquet(path))
+        path = Path(path)
+        if path.suffix == ".parquet":
+            return cls(pd.read_parquet(path))
+        if path.suffix != ".json":
+            raise ValueError(f"unsupported score format {path.suffix!r} (use .json or .parquet)")
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if doc.get("schema") != SCORES_SCHEMA:
+            raise ValueError(f"{path}: unexpected schema {doc.get('schema')!r}")
+        cols: dict[str, list] = {c: [] for c in SCORE_COLUMNS}
+        for model_id, groups in doc["models"].items():
+            for g in groups:
+                for bench, v in g["scores"].items():
+                    cols["model_id"].append(model_id)
+                    cols["revision"].append(g["revision"])
+                    cols["benchmark"].append(bench)
+                    cols["score"].append(np.nan if v["score"] is None else v["score"])
+                    cols["stderr"].append(np.nan if v["stderr"] is None else v["stderr"])
+                    cols["n_items"].append(v["n_items"])
+                    cols["source"].append(g["source"])
+                    cols["protocol_version"].append(g["protocol_version"])
+                    cols["date"].append(g["date"])
+        df = pd.DataFrame(cols)
+        df["n_items"] = pd.array(cols["n_items"], dtype="Int64")
+        return cls(df)
 
     def save(self, path: str | Path) -> None:
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.df.to_parquet(path, index=False)
+        """Atomic. .json: nested per model, grouped by (source, revision, protocol_version, date)."""
+        path = Path(path)
+        if path.suffix == ".parquet":
+            atomic_write(path, lambda t: self.df.to_parquet(t, index=False))
+            return
+        if path.suffix != ".json":
+            raise ValueError(f"unsupported score format {path.suffix!r} (use .json or .parquet)")
+        d = self.df
+        models: dict[str, dict[tuple, dict]] = {}
+        for m, rev, b, sc, se, n, src, pv, dt in zip(*(d[c].tolist() for c in SCORE_COLUMNS)):
+            key = tuple(_py(x) for x in (src, rev, pv, dt))
+            grp = models.setdefault(m, {}).setdefault(key, {})
+            grp[b] = {"score": _py(sc), "stderr": _py(se), "n_items": _py(n)}
+        out = {}
+        for m in sorted(models):
+            groups = models[m]
+            out[m] = [dict(source=k[0], revision=k[1], protocol_version=k[2], date=k[3],
+                           scores=dict(sorted(groups[k].items())))
+                      for k in sorted(groups, key=lambda k: tuple("" if x is None else x for x in k))]
+        write_json_atomic(path, {"schema": SCORES_SCHEMA, "models": out})
 
     def __len__(self) -> int:
         return len(self.df)

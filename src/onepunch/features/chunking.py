@@ -1,4 +1,4 @@
-"""Byte-chunk features (Eq. chunk in formulation_draft.txt). Pure numpy/torch."""
+"""Byte-chunk features (Eq. chunk in docs/formulation_draft.txt). Pure numpy/torch."""
 
 from __future__ import annotations
 

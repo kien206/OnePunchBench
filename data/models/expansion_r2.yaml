@@ -1,0 +1,82 @@
+# Model expansion, round 2: new labs and new fine-tunes <= 2B, scored with our own lm-eval run
+# (python scripts/add_model.py --list data/models/expansion_r2.yaml [--only-split train]).
+# Verified on the Hub 2026-11-07: every repo has *.safetensors, params <= 2.03B.
+# Dropped (no *.safetensors in the repo): allenai/OLMo-2-0425-1B-SFT, allenai/OLMo-2-0425-1B-DPO.
+# Dropped (tokenizer_config.json of transformers 5, does not load in 4.57.6):
+#   reaperdoesntknow/Qwen3-0.6B-Distilled-30B-A3B-Thinking-SFT, reaperdoesntknow/Qwen3-1.7B-Coder-Distilled-SFT.
+# Entry keys: model_id, chat_template (true = apply the chat template + multi-turn few-shot),
+#   lmeval_model_args (extra lm-eval --model_args), moe (override the arch-based flag),
+#   split (per-model override, written to data/split_overrides.yaml), note.
+# The split of a model comes from data/splits.yaml (family lists), except where `split:` is set.
+models:
+  # ---- train: Qwen3 (post-trained Qwen3 templates support enable_thinking; off, as in the OLL chat protocol)
+  - {model_id: Qwen/Qwen3-0.6B-Base, chat_template: false}
+  - {model_id: Qwen/Qwen3-0.6B, chat_template: true, lmeval_model_args: {enable_thinking: false}}
+  - {model_id: Qwen/Qwen3-1.7B-Base, chat_template: false}
+  - {model_id: Qwen/Qwen3-1.7B, chat_template: true, lmeval_model_args: {enable_thinking: false}}
+  # top fine-tunes of Qwen3-0.6B (scripts/discover_finetunes.py, hand-reviewed; one per uploader;
+  # skipped: unsloth mirrors, Qwen3Guard-Gen (safety classifier), nur-dev/farabi (auto-gated), Huihui MoE (MoE))
+  - {model_id: suayptalha/Qwen3-0.6B-Code-Expert, chat_template: true, lmeval_model_args: {enable_thinking: false}}   # Qwen/Qwen3-0.6B / 0.60B / 1878 downloads
+  - {model_id: tabularisai/Qwen3-0.3B-distil, chat_template: true, lmeval_model_args: {enable_thinking: false}}   # Qwen/Qwen3-0.6B / 0.38B / 1445 downloads (pruned + distilled)
+  - {model_id: superwhisper/s1-mini, chat_template: true, lmeval_model_args: {enable_thinking: false}}   # Qwen/Qwen3-0.6B / 0.75B / 1920 downloads
+  # top fine-tunes of Qwen3-1.7B (skipped: unsloth mirror, abliterated / uncensored variants, guard / reranker models)
+  - {model_id: uniqueplayer9102/Nora0.1-1.7B, chat_template: true, lmeval_model_args: {enable_thinking: false}}   # Qwen/Qwen3-1.7B / 1.72B / 1573 downloads
+  - {model_id: morriszjm/Tacit-1.7B, chat_template: true, lmeval_model_args: {enable_thinking: false}}   # Qwen/Qwen3-1.7B / 1.72B / 1675 downloads
+  - {model_id: kurakurai/Luth-1.7B-Instruct, chat_template: true}   # Qwen/Qwen3-1.7B / 1.72B / 484 downloads (French; its template has no enable_thinking)
+
+  # ---- train: Gemma-3 (google repos are gated: the HF token needs the license accepted)
+  - {model_id: google/gemma-3-270m, chat_template: false}
+  - {model_id: google/gemma-3-270m-it, chat_template: true}
+  - {model_id: google/gemma-3-1b-pt, chat_template: false}
+  - {model_id: google/gemma-3-1b-it, chat_template: true}
+  # top fine-tunes of gemma-3-270m / gemma-3-270m-it (skipped: unsloth mirrors, FoodExtract duplicates, the -it mirror daniel-dona)
+  - {model_id: reaperdoesntknow/gemma-270m-math-reasoner, chat_template: true}   # google/gemma-3-270m / 0.27B / 2850 downloads
+  - {model_id: NbAiLab/borealis-270m, chat_template: true}   # google/gemma-3-270m-it / 0.27B / 739 downloads
+  - {model_id: rony/gemma3-270m-typed-decisions, chat_template: true}   # google/gemma-3-270m-it / 0.27B / 1007 downloads
+  - {model_id: issai/foggen-gemma3-270m, chat_template: true}   # google/gemma-3-270m / 0.27B / 412 downloads
+  # top fine-tunes of gemma-3-1b-it (skipped: unsloth mirror, 770M pruned aac-board model, abliterated variants, data-poisoning study)
+  - {model_id: google/gemma-3-1b-it-qat-q4_0-unquantized, chat_template: true}   # google/gemma-3-1b-it / 1.00B / 794 downloads (official QAT weights, bf16)
+  - {model_id: emonHasan01/BanglaGPT-Pro, chat_template: true}   # google/gemma-3-1b-it / 1.00B / 1641 downloads
+  - {model_id: NbAiLab/borealis-1b, chat_template: true}   # google/gemma-3-1b-it / 1.00B / 995 downloads
+  - {model_id: issai/foggen-gemma3-1b, chat_template: true}   # google/gemma-3-1b-it / 1.00B / 409 downloads
+
+  # ---- train: Qwen2.5 Coder / Math (their Hub base_model chain ends in the existing Qwen2.5 families)
+  - {model_id: Qwen/Qwen2.5-Coder-0.5B, chat_template: false}
+  - {model_id: Qwen/Qwen2.5-Coder-0.5B-Instruct, chat_template: true}
+  - {model_id: Qwen/Qwen2.5-Coder-1.5B, chat_template: false}
+  - {model_id: Qwen/Qwen2.5-Coder-1.5B-Instruct, chat_template: true}
+  - {model_id: Qwen/Qwen2.5-Math-1.5B, chat_template: false}
+
+  # ---- train: dense Granite-4.0 (was val until 2026-11-29). The arch (GraniteMoeHybridForCausalLM) matches the testC pattern *Moe*,
+  # so `moe: false` plus an explicit `split: train` (per-model override) is needed.
+  - {model_id: ibm-granite/granite-4.0-350m-base, chat_template: false, moe: false, split: train}
+  - {model_id: ibm-granite/granite-4.0-350m, chat_template: true, moe: false, split: train}
+  - {model_id: ibm-granite/granite-4.0-1b-base, chat_template: false, moe: false, split: train}
+  - {model_id: ibm-granite/granite-4.0-1b, chat_template: true, moe: false, split: train}
+
+  # ---- testB: released after the leaderboard was retired (listed in splits.yaml `testB`)
+  - {model_id: allenai/OLMo-2-0425-1B, chat_template: false}
+  - {model_id: allenai/OLMo-2-0425-1B-Instruct, chat_template: true}
+  - {model_id: LGAI-EXAONE/EXAONE-4.0-1.2B, chat_template: true, lmeval_model_args: {enable_thinking: false}}
+  - {model_id: baidu/ERNIE-4.5-0.3B-PT, chat_template: true}
+  - {model_id: baidu/ERNIE-4.5-0.3B-Base-PT, chat_template: false}
+  - {model_id: tencent/Hunyuan-0.5B-Pretrain, chat_template: false}
+  - {model_id: tencent/Hunyuan-0.5B-Instruct, chat_template: true, lmeval_model_args: {enable_thinking: false}}
+  - {model_id: tencent/Hunyuan-1.8B-Pretrain, chat_template: false}
+  - {model_id: tencent/Hunyuan-1.8B-Instruct, chat_template: true, lmeval_model_args: {enable_thinking: false}}
+  # facebook/MobileLLM-R1 repos are gated (the HF token needs access)
+  - {model_id: facebook/MobileLLM-R1-950M, chat_template: true, note: gated}
+  - {model_id: facebook/MobileLLM-R1-950M-base, chat_template: false, note: gated}
+
+  # ---- testC: hybrid / recurrent architectures (Lfm2, FalconH1, GraniteMoeHybrid with mamba layers)
+  - {model_id: LiquidAI/LFM2-350M, chat_template: true}
+  - {model_id: LiquidAI/LFM2-700M, chat_template: true}
+  - {model_id: LiquidAI/LFM2-1.2B, chat_template: true}
+  - {model_id: LiquidAI/LFM2.5-1.2B-Base, chat_template: false}
+  - {model_id: LiquidAI/LFM2.5-1.2B-Instruct, chat_template: true}
+  - {model_id: tiiuae/Falcon-H1-0.5B-Base, chat_template: false}
+  - {model_id: tiiuae/Falcon-H1-0.5B-Instruct, chat_template: true}
+  - {model_id: tiiuae/Falcon-H1-1.5B-Base, chat_template: false}
+  - {model_id: tiiuae/Falcon-H1-1.5B-Instruct, chat_template: true}
+  - {model_id: ibm-granite/granite-4.0-h-350m, chat_template: true}
+  - {model_id: ibm-granite/granite-4.0-h-1b, chat_template: true}

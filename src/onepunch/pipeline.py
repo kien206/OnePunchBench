@@ -26,16 +26,17 @@ from omegaconf import DictConfig, OmegaConf
 
 from onepunch.data.registry import Registry, select_pool
 from onepunch.data.scores import ScoreTable
-from onepunch.episodes import EpisodeSampler, build_step_pool_cfg, select_lambda0, standardize_scales
+from onepunch.episodes import (EpisodeSampler, benchmark_weights, build_step_pool_cfg, select_lambda0,
+                               standardize_scales)
 from onepunch.eval.bootstrap import family_bootstrap
 from onepunch.eval.baselines import baseline_metrics
-from onepunch.eval.lofo import FittedPredictor, fit_predictor
-from onepunch.eval.metrics import mean_spearman, standardized_mse, summarize
+from onepunch.eval.lofo import FittedPredictor, fit_predictor, lofo_predict
+from onepunch.eval.metrics import mean_pearson, mean_spearman, standardized_mse, summarize
 from onepunch.features import build_feature_source
 from onepunch.features.hf_backend import load_tokenizer
 from onepunch.readout import build_readout, lambda0_grid
-from onepunch.search import (EpisodicObjective, SearchLoop, ValidationObjective, build_constraints,
-                             build_optimizer)
+from onepunch.search import (GCG, EpisodicObjective, LofoSelector, SearchLoop, build_active_schedule,
+                             build_constraints, build_optimizer)
 from onepunch.types import FeatureSource, ModelSpec
 from onepunch.utils.experiment import Population, load_population, load_prompt, start_run
 
@@ -74,6 +75,24 @@ def _feature_cfg_from_meta(cfg: DictConfig, meta: dict[str, Any]) -> DictConfig:
 
 # --------------------------------------------------------------------------- evaluation
 
+def prediction_metrics(pred: np.ndarray, pop: Population, sigma: np.ndarray, n_boot: int,
+                       rng: np.random.Generator) -> dict[str, float]:
+    """summarize() (spearman, pearson, rmse, mae, ...) + `loss` in search units + family-bootstrap CIs."""
+    metrics = summarize(pred, pop.S, pop.families, pop.benchmarks)
+    metrics["loss"] = standardized_mse(pred, pop.S, sigma)
+    if len(set(pop.families)) > 1:
+        for name, fn in (("spearman", mean_spearman), ("pearson", mean_pearson)):
+            _, lo, hi = family_bootstrap(fn, pred, pop.S, pop.families, n_boot=n_boot, rng=rng)
+            metrics.update({f"{name}/mean_ci_lo": lo, f"{name}/mean_ci_hi": hi})
+    metrics["n_models"], metrics["n_families"] = len(pop), len(set(pop.families))
+    return metrics
+
+
+def _log_split(name: str, m: dict[str, float]) -> None:
+    log.info("eval %-10s n=%-4d mae=%.2f rmse=%.2f spearman=%.3f pearson=%.3f loss=%.3f", name,
+             int(m["n_models"]), m["mae/mean"], m["rmse/mean"], m["spearman/mean"], m["pearson/mean"], m["loss"])
+
+
 def evaluate(predictor: FittedPredictor, extractor: FeatureSource, pop: Population, prompt: bytes,
              n_boot: int, rng: np.random.Generator) -> tuple[dict[str, float], np.ndarray, Population]:
     """Metrics of the predictor on `pop` (which has ground truth); returns (metrics, predictions, scored).
@@ -93,12 +112,8 @@ def evaluate(predictor: FittedPredictor, extractor: FeatureSource, pop: Populati
     if len(pop) == 0:
         raise RuntimeError("no model of this split could be scored")
     pred = predictor.predict(np.stack(rows))
-    metrics = summarize(pred, pop.S, pop.families, pop.benchmarks)
-    metrics["loss"] = standardized_mse(pred, pop.S, predictor.sigma)
-    if len(set(pop.families)) > 1:
-        _, lo, hi = family_bootstrap(mean_spearman, pred, pop.S, pop.families, n_boot=n_boot, rng=rng)
-        metrics.update({"spearman/mean_ci_lo": lo, "spearman/mean_ci_hi": hi})
-    metrics["n_models"], metrics["n_families"], metrics["n_failed"] = len(pop), len(set(pop.families)), n_failed
+    metrics = prediction_metrics(pred, pop, predictor.sigma, n_boot, rng)
+    metrics["n_failed"] = n_failed
     return metrics, pred, pop
 
 
@@ -119,10 +134,10 @@ def train(cfg: DictConfig) -> Path:
     run = start_run(cfg, "train")
     t, roles = cfg.train, cfg.roles
     pop = load_population(cfg)
-    tr, va = pop.where(roles.train), pop.where(roles.val or [])
+    tr = pop.where(roles.train)
     if len(set(tr.families)) < 2:
         raise SystemExit(f"need >= 2 training families, got {len(set(tr.families))} (pool={cfg.pool})")
-    log.info("train: %d models / %d families; val: %d models", len(tr), len(set(tr.families)), len(va))
+    log.info("train: %d models / %d families", len(tr), len(set(tr.families)))
 
     init = load_prompt(cfg, t.init_prompt)
     persistent = build_feature_source(cfg)                # named prompts -> disk cache
@@ -134,27 +149,34 @@ def train(cfg: DictConfig) -> Path:
 
     optimizer = build_optimizer(cfg.search)
     history: list[dict] = []
-    init_val = math.nan
+    init_sel = math.nan
     summary: dict[str, Any] = {"n_train_models": len(tr), "n_train_families": len(set(tr.families)),
-                               "n_val_models": len(va), "lambda0/init": getattr(readout, "lambda0", None)}
+                               "lambda0/init": getattr(readout, "lambda0", None)}
     if optimizer is None:
         log.info("search=none: fixed-prompt training (readout only)")
         best = init
     else:
+        weights = benchmark_weights(tr.S, tr.n_items, cfg.episodes.get("benchmark_weights"))
+        log.info("benchmark weights of the search loss: %s",
+                 {b: round(float(w), 3) for b, w in zip(tr.benchmarks, weights)})
+        summary.update({f"search/benchmark_weight/{b}": float(w) for b, w in zip(tr.benchmarks, weights)})
         objective = EpisodicObjective(source, tr.specs, tr.S, tr.families, tr.tokenizers,
                                       EpisodeSampler.from_cfg(cfg.episodes), readout, sigma,
-                                      step_pool=build_step_pool_cfg(cfg.episodes))
-        val = ValidationObjective(source, tr.specs, tr.S, va.specs, va.S, readout, sigma) if len(va) else None
-        if val is None:
-            log.warning("no validation models: the best prompt is chosen by step loss")
+                                      step_pool=build_step_pool_cfg(cfg.episodes), weights=weights)
+        selector = LofoSelector(source, tr.specs, tr.S, tr.families, readout, sigma, weights)
         reps = {tok: s for tok, s in zip(pop.tokenizers, pop.specs)}   # one model per tokenizer
         constraints = build_constraints(cfg.search, int(cfg.features.d) * int(cfg.features.get("l_chunk", 0)),
                                         [load_tokenizer(s) for s in reps.values()])
-        loop = SearchLoop(optimizer, objective, val, constraints, logger=run.logger,
+        schedule = build_active_schedule(cfg.search, tr.surrogate_groups, tr.tokenizers)
+        if schedule is None and isinstance(optimizer, GCG):
+            raise SystemExit("search=gcg needs search.surrogate.groups (surrogate groups that give gradients)")
+        if schedule is not None:
+            summary["search/surrogate_groups"] = list(schedule.groups)
+        loop = SearchLoop(optimizer, objective, selector, constraints, logger=run.logger, active_schedule=schedule,
                           **OmegaConf.to_container(cfg.search.loop, resolve=True))
         result = loop.run(init, run.rng)
-        best, history, init_val = result.best_prompt, result.history, result.init_val_loss
-        summary.update({"val/init_loss": init_val, "val/best_loss": result.best_val_loss,
+        best, history, init_sel = result.best_prompt, result.history, result.init_select_loss
+        summary.update({"select/init_loss": init_sel, "select/best_loss": result.best_select_loss,
                         "train/best_step_loss": result.best_step_loss, "stopped_early": len(history) < loop.steps})
         if t.cv_lambda0:   # formulation: lambda0 re-selected for p*
             lofo = _cv_lambda0(readout, persistent, tr, best, grid)
@@ -166,13 +188,21 @@ def train(cfg: DictConfig) -> Path:
             "lambda0": getattr(readout, "lambda0", None), "score_sources": list(cfg.scores.sources)}
     predictor = fit_predictor(Phi, tr.S, readout, bool(cfg.episodes.standardize), meta=meta)
     art = save_artifact(run.out_dir / "artifact", best, predictor, cfg, tr.model_ids)
-    init_rec = [] if math.isnan(init_val) else [{"step": -1, "val_loss": init_val}]  # step -1: initial prompt
+    init_rec = [] if math.isnan(init_sel) else [{"step": -1, "select_loss": init_sel}]  # step -1: initial prompt
     (run.out_dir / "history.json").write_text(json.dumps(init_rec + history, indent=1, default=float))
 
     summary.update({"prompt_changed": best != init, "steps_run": len(history),
                     "lambda0/final": getattr(readout, "lambda0", None), "train/lofo_loss": lofo})
-    scored: dict[str, Population] = {}   # per split, the models the prompt predictor was scored on
-    for split in dict.fromkeys(list(roles.val or []) + list(roles.eval or [])):   # val: cached by the search
+    # training metrics: in-sample fit of the final readout, and leave-one-family-out predictions
+    standardize = bool(cfg.episodes.standardize)
+    for name, pred in (("train", predictor.predict(Phi)),
+                       ("train_lofo", lofo_predict(Phi, tr.S, tr.families, readout, standardize))):
+        metrics = prediction_metrics(pred, tr, predictor.sigma, int(t.n_boot), run.rng)
+        metrics["n_failed"] = 0
+        summary.update({f"eval/{name}/{k}": v for k, v in metrics.items()})
+        _log_split(name, metrics)
+    scored: dict[str, Population] = {"train": tr}   # per split, the models the prompt predictor was scored on
+    for split in dict.fromkeys(roles.eval or []):
         ev = pop.where([split])
         if len(ev) == 0:
             continue
@@ -183,15 +213,16 @@ def train(cfg: DictConfig) -> Path:
             summary[f"eval/{split}/error"] = f"{type(e).__name__}: {e}"
             continue
         summary.update({f"eval/{split}/{k}": v for k, v in metrics.items()})
-        log.info("eval %-6s n=%-4d spearman=%.3f rmse=%.2f loss=%.3f", split, len(ev), metrics["spearman/mean"],
-                 metrics["rmse/mean"], metrics["loss"])
+        _log_split(split, metrics)
     if t.get("baselines"):   # prompt-free reference points on the same models
         base = baseline_metrics(list(t.baselines), tr, scored, lambda: build_readout(cfg.readout), grid,
-                                bool(cfg.episodes.standardize))
+                                standardize)
         summary.update(base)
         for name in t.baselines:
             log.info("baseline %-10s train lofo=%.3f  %s", name, base[f"baseline/{name}/train/lofo_loss"],
-                     "  ".join(f"{s} loss={base[f'baseline/{name}/{s}/loss']:.3f}" for s in scored))
+                     "  ".join(f"{s} mae={base[f'baseline/{name}/{s}/mae']:.2f} "
+                               f"pearson={base[f'baseline/{name}/{s}/pearson']:.3f}"
+                               for s in ["train_lofo", *scored]))
     (run.out_dir / "metrics.json").write_text(json.dumps(summary, indent=1, default=float))
     run.logger.summary(summary)
     run.logger.log_artifact("onepunch_artifact", "model", [art / f for f in
@@ -243,8 +274,8 @@ def predict(cfg: DictConfig) -> pd.DataFrame:
         metrics = summarize(pred[full], S[full], fams, benches)
         (run.out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1, default=float))
         run.logger.summary(metrics)
-        log.info("ground truth for %d models: spearman=%.3f rmse=%.2f", int(full.sum()),
-                 metrics["spearman/mean"], metrics["rmse/mean"])
+        log.info("ground truth for %d models: mae=%.2f rmse=%.2f spearman=%.3f pearson=%.3f", int(full.sum()),
+                 metrics["mae/mean"], metrics["rmse/mean"], metrics["spearman/mean"], metrics["pearson/mean"])
     df.to_csv(run.out_dir / "predictions.csv", index=False)
     run.logger.log_table("predict/predictions", list(df.columns), df.itertuples(index=False))
     run.logger.finish()

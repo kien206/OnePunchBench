@@ -1,4 +1,4 @@
-"""Keeps recently used models' weights in pinned host RAM so reloading to GPU is fast."""
+"""Keeps recently used models' weights in host RAM so reloading to GPU is fast."""
 
 from __future__ import annotations
 
@@ -25,9 +25,10 @@ class _Entry:
     model: Any
     tokenizer: Any
     tensors: list[torch.Tensor]       # parameters + buffers of the model (their .data is swapped)
-    host: list[torch.Tensor]          # the same data on the host (pinned when possible)
-    nbytes: int
+    host: list[torch.Tensor]          # the same data on the host (pinned when possible; maybe bf16, see compact_host)
+    nbytes: int                       # bytes of the host copies
     cached: bool
+    dtypes: list[torch.dtype] = field(default_factory=list)  # dtype of each tensor on the device
     backend: HFBackend | None = field(default=None)
 
 
@@ -42,12 +43,17 @@ class ModelPool:
     """
 
     def __init__(self, capacity_gb: float = 0.0, device: str = "cuda", backend_cls: Any = None,
-                 pin_memory: bool = False, **backend_kwargs: Any):
+                 pin_memory: bool = False, compact_host: bool = True, **backend_kwargs: Any):
         """pin_memory: keep host copies in pinned memory (faster H2D copies). Off by default: torch's
         caching pinned allocator does not return freed blocks to the OS, so evicting models of varying
-        sizes grows host RAM well past `capacity_gb` (a 115 GB host was OOM-killed this way)."""
+        sizes grows host RAM well past `capacity_gb` (a 115 GB host was OOM-killed this way).
+
+        compact_host: store a float32 parameter's host copy in bfloat16 when that is lossless (bf16
+        checkpoints upcast at load), and upcast again on the device: bit-identical weights, half the
+        host RAM. Buffers (e.g. rotary inv_freq) are never compacted."""
         self.backend_cls = backend_cls or HFBackend
         self.pin_memory = pin_memory
+        self.compact_host = compact_host
         self.capacity = int(capacity_gb * 2**30)
         self.device = device
         self.backend_kwargs = backend_kwargs
@@ -67,9 +73,22 @@ class ModelPool:
                 del self._entries[k]
                 log.info("pool: evicted %s", k[0])
 
+    def _host_copies(self, model: Any) -> list[torch.Tensor]:
+        """Host tensor per parameter/buffer; lossless bf16 copies of float32 parameters if compact_host."""
+        params = list(model.parameters())
+        out = []
+        for i, t in enumerate(params + list(model.buffers())):
+            h = t.data
+            if self.compact_host and i < len(params) and h.dtype == torch.float32:
+                c = h.to(torch.bfloat16)
+                if torch.equal(c.float(), h):
+                    h = c
+            out.append(h)
+        return out
+
     def _to_device(self, e: _Entry) -> None:
-        for t, h in zip(e.tensors, e.host):
-            t.data = h.to(self.device, non_blocking=True)
+        for t, h, dt in zip(e.tensors, e.host, e.dtypes):
+            t.data = h.to(self.device, non_blocking=True).to(dt)
         if torch.cuda.is_available():
             torch.cuda.synchronize()
 
@@ -87,20 +106,21 @@ class ModelPool:
             else:
                 model = load_model(spec, "cpu", self.backend_kwargs.get("attn_implementation", "sdpa"))
                 tensors = list(model.parameters()) + list(model.buffers())
-                nbytes = sum(t.numel() * t.element_size() for t in tensors)
+                host = self._host_copies(model)
+                nbytes = sum(h.numel() * h.element_size() for h in host)
                 if nbytes > self.capacity:
                     model = model.to(self.device)
                     e = _Entry(model, tok, [], [], nbytes, cached=False)
                 else:
-                    host = []
-                    for t in tensors:
+                    dtypes = [t.dtype for t in tensors]
+                    for i, (t, h) in enumerate(zip(tensors, host)):
                         if self.pin_memory:
                             try:
-                                t.data = t.data.pin_memory()
+                                h = h.pin_memory()
                             except RuntimeError:  # cannot pin: keep pageable memory
                                 pass
-                        host.append(t.data)
-                    e = _Entry(model, tok, tensors, host, nbytes, cached=True)
+                        t.data = host[i] = h  # frees the float32 copy of compacted tensors
+                    e = _Entry(model, tok, tensors, host, nbytes, cached=True, dtypes=dtypes)
                     self._to_device(e)
             self._entries[k] = e
         elif e.cached:

@@ -1,0 +1,6 @@
+# Per-model split overrides, written by scripts/add_model.py (--split or a model-list `split:`).
+# Machine-written: edit with care. Merged into `overrides` of splits.yaml (this file wins).
+ibm-granite/granite-4.0-1b: train
+ibm-granite/granite-4.0-1b-base: train
+ibm-granite/granite-4.0-350m: train
+ibm-granite/granite-4.0-350m-base: train

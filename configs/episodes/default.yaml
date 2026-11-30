@@ -10,4 +10,5 @@ n_episodes: 8
 step_families: 8           # per-step model pool: 8 families x 3 models = 24 models
 step_models_per_family: 3  # NOTE: episodes are drawn inside this pool, so sizes are capped by it
 redraw_pool_every: 10      # steps
+benchmark_weights: noise   # search loss: weight 1 - (sampling noise share) per benchmark; null = equal weights
 standardize: true          # sigma_k = std over training models (false -> sigma = 1)

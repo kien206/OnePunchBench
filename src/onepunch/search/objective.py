@@ -1,4 +1,4 @@
-"""Search objectives: the episodic step loss L(p) and the validation loss."""
+"""Search objectives: the episodic step loss L(p), and the selector that picks the best prompt."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Any, Sequence
 import numpy as np
 import torch
 
-from onepunch.episodes.loss import episode_loss, validation_loss
+from onepunch.episodes.loss import episode_loss, lofo_loss
 from onepunch.episodes.sampler import EpisodeSampler, sample_step_pool
 from onepunch.readout.base import Readout
 from onepunch.types import Episode, FeatureSource, ModelSpec
@@ -28,17 +28,20 @@ class EpisodicObjective:
 
     def __init__(self, source: FeatureSource, models: Sequence[ModelSpec], S: np.ndarray,
                  families: Sequence, tokenizers: Sequence, sampler: EpisodeSampler, readout: Readout,
-                 sigma: np.ndarray | None, step_pool: dict | None = None, center: bool = True):
+                 sigma: np.ndarray | None, step_pool: dict | None = None, center: bool = True,
+                 weights: np.ndarray | None = None):
         self.source, self.models = source, list(models)
         self.S = np.asarray(S, dtype=np.float64)
         self.families, self.tokenizers = np.asarray(families), np.asarray(tokenizers)
         self.sampler, self.readout, self.sigma = sampler, readout, sigma
-        self.step_pool, self.center = step_pool, center
+        self.step_pool, self.center, self.weights = step_pool, center, weights
         self.n_steps = 0
         self._pool: np.ndarray | None = None
         self._pool_key: Any = None
         self.rows = np.arange(0)           # global indices of the models used this step
         self.episodes: list[Episode] = []  # indices into `rows`
+        self.active: np.ndarray | None = None  # [N] bool, active surrogate group (None: no group)
+        self.active_tokenizer: str | None = None
 
     def new_step(self, rng: np.random.Generator, active_mask: np.ndarray | None = None,
                  active_tokenizer: str | None = None) -> None:
@@ -63,6 +66,7 @@ class EpisodicObjective:
         remap[used] = np.arange(len(used))
         self.rows = pool[used]
         self.episodes = [Episode(remap[e.in_idx], remap[e.out_idx], e.tokenizer_disjoint) for e in eps]
+        self.active, self.active_tokenizer = act, active_tokenizer
         self.n_steps += 1
 
     @property
@@ -70,9 +74,13 @@ class EpisodicObjective:
         return [self.models[i] for i in self.rows]
 
     def extras(self) -> dict[str, Any]:
-        """What gradient-based optimizers need (for SearchState.extras)."""
+        """What gradient-based optimizers need (for SearchState.extras).
+
+        active_rows: indices into step_models of the active surrogate group's models."""
+        active_rows = (np.arange(0) if self.active is None else np.flatnonzero(self.active[self.rows]))
         return {"episodes": self.episodes, "step_models": self.step_models, "step_rows": self.rows,
-                "S_step": self.S[self.rows], "sigma": self.sigma, "readout": self.readout}
+                "S_step": self.S[self.rows], "sigma": self.sigma, "readout": self.readout,
+                "center": self.center, "weights": self.weights, "active_rows": active_rows, "active_tokenizer": self.active_tokenizer}
 
     def features(self, prompts: Sequence[bytes]) -> np.ndarray:
         """[N_step, P, d] features of the step's models."""
@@ -83,23 +91,25 @@ class EpisodicObjective:
             raise RuntimeError("call new_step() before scoring")
         Phi = torch.as_tensor(self.features(prompts), dtype=torch.float64)
         with torch.no_grad():
-            loss = episode_loss(Phi, self.S[self.rows], self.episodes, self.readout, self.sigma, self.center)
+            loss = episode_loss(Phi, self.S[self.rows], self.episodes, self.readout, self.sigma, self.center,
+                                self.weights)
         return loss.numpy()
 
 
-class ValidationObjective:
-    """Validation loss: readout fitted on all training models, error on the validation models."""
+class LofoSelector:
+    """Selection loss of one prompt: leave-one-family-out error on all training models.
 
-    def __init__(self, source: FeatureSource, train_models: Sequence[ModelSpec], S_train: np.ndarray,
-                 val_models: Sequence[ModelSpec], S_val: np.ndarray, readout: Readout,
-                 sigma: np.ndarray | None, center: bool = True):
-        self.source, self.readout, self.sigma, self.center = source, readout, sigma, center
-        self.train_models, self.val_models = list(train_models), list(val_models)
-        self.S_train, self.S_val = np.asarray(S_train, dtype=np.float64), np.asarray(S_val, dtype=np.float64)
+    Unlike the step loss it always uses the same models and folds, so values of different steps are
+    comparable. It is optimistic: the search optimizes the prompt on these families.
+    """
+
+    def __init__(self, source: FeatureSource, models: Sequence[ModelSpec], S: np.ndarray, families: Sequence,
+                 readout: Readout, sigma: np.ndarray | None, weights: np.ndarray | None = None,
+                 center: bool = True):
+        self.source, self.models, self.families = source, list(models), np.asarray(families)
+        self.S = np.asarray(S, dtype=np.float64)
+        self.readout, self.sigma, self.weights, self.center = readout, sigma, weights, center
 
     def __call__(self, prompt: bytes) -> float:
-        Phi = self.source.features(self.train_models + self.val_models, [prompt])[:, 0, :]
-        n = len(self.train_models)
-        with torch.no_grad():
-            return float(validation_loss(Phi[:n], self.S_train, Phi[n:], self.S_val, self.readout,
-                                         self.sigma, self.center))
+        Phi = self.source.features(self.models, [prompt])[:, 0, :]
+        return lofo_loss(Phi, self.S, self.families, self.readout, self.sigma, self.center, self.weights)

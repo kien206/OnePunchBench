@@ -15,6 +15,7 @@ from onepunch.types import Optimizer, SearchState
 from onepunch.utils.wandb_logger import Logger
 
 ActiveSchedule = Callable[[int], "tuple[np.ndarray | None, str | None]"]
+Checkpoint = Callable[[dict[str, Any]], None]
 
 
 log = logging.getLogger(__name__)
@@ -45,17 +46,28 @@ class SearchLoop:
     Optional hooks: `optimizer.before_step(objective, state)` (e.g. GCG computes gradients there),
     `optimizer.last_stats` (dict merged into the step's history record and logged metrics);
     `active_schedule(step) -> (active_mask, active_tokenizer)` rotates surrogate groups.
+    `checkpoint(state)` is called after every selection check (initial prompt, every `select_every`
+    steps, the end) with the best and current prompts and the history so far (see `_ckpt_state`).
     """
 
     def __init__(self, optimizer: Optimizer, objective: Any, selector: Callable[[bytes], float] | None = None,
                  constraints: PromptConstraints | None = None, steps: int = 100, select_every: int = 10,
                  patience: int = 5, logger: Logger | None = None, log_prompt_every: int = 10,
-                 active_schedule: ActiveSchedule | None = None):
+                 active_schedule: ActiveSchedule | None = None, checkpoint: Checkpoint | None = None):
         self.optimizer, self.objective, self.selector, self.constraints = optimizer, objective, selector, constraints
         self.steps, self.select_every, self.patience = int(steps), int(select_every), int(patience)
         self.logger = logger if logger is not None else Logger({"mode": "disabled"})
         self.log_prompt_every = int(log_prompt_every)
         self.active_schedule = active_schedule
+        self.checkpoint = checkpoint
+
+    def _save(self, **state: Any) -> None:
+        if self.checkpoint is None:
+            return
+        try:
+            self.checkpoint(state)
+        except Exception:  # a failed checkpoint write must not stop a long search
+            log.exception("checkpoint failed (search continues)")
 
     def run(self, init_prompt: bytes, rng: np.random.Generator) -> SearchResult:
         t0 = time.time()
@@ -68,6 +80,9 @@ class SearchLoop:
             log.info("step 0/%d (initial prompt) select=%.4f %.0fs", self.steps, init_sel, time.time() - t0)
             self.logger.log({"select/loss": best_sel, "select/best_loss": best_sel, "select/stall": 0,
                              "search/prompt_bytes": len(current)}, step=0)
+            self._save(steps_done=0, finished=False, best_prompt=best, best_select_loss=best_sel,
+                       current_prompt=current, init_select_loss=init_sel, stall=0, history=history,
+                       wall_time=time.time() - t0)
         last_checked = True
 
         for t in range(self.steps):
@@ -106,6 +121,10 @@ class SearchLoop:
                     stall += 1
                     stop = stall >= self.patience
             history.append(rec)
+            if last_checked:
+                self._save(steps_done=t + 1, finished=False, best_prompt=best, best_select_loss=best_sel,
+                           current_prompt=current, init_select_loss=init_sel, stall=stall, history=history,
+                           wall_time=time.time() - t0)
             log.info("step %d/%d loss=%.4f (before %.4f) valid=%d/%d%s %.0fs", t + 1, self.steps, cur_loss,
                      rec.get("loss_before", math.nan), len(cands), rec.get("n_proposed", len(cands)),
                      f" select={rec['select_loss']:.4f}" if "select_loss" in rec else "", rec["wall_time"])
@@ -133,6 +152,10 @@ class SearchLoop:
             if m < best_sel:
                 best, best_sel = current, m
             self.logger.log({"select/loss": m, "select/best_loss": best_sel}, step=len(history))
+        if self.selector is not None:
+            self._save(steps_done=len(history), finished=True, best_prompt=best, best_select_loss=best_sel,
+                       current_prompt=current, init_select_loss=init_sel, stall=stall, history=history,
+                       wall_time=time.time() - t0)
         return SearchResult(best_prompt=best, best_select_loss=best_sel if self.selector else math.nan,
                             final_prompt=current, history=history,
                             best_step_loss=best_step_loss if self.selector is None else math.nan,

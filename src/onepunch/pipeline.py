@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 from omegaconf import DictConfig, OmegaConf
 
-from onepunch.data.registry import Registry, select_pool
+from onepunch.data.registry import Registry, atomic_write, select_pool
 from onepunch.data.scores import ScoreTable
 from onepunch.episodes import (EpisodeSampler, benchmark_weights, build_step_pool_cfg, select_lambda0,
                                standardize_scales)
@@ -119,6 +119,28 @@ def evaluate(predictor: FittedPredictor, extractor: FeatureSource, pop: Populati
 
 # --------------------------------------------------------------------------- training
 
+def write_search_checkpoint(out: Path, state: dict[str, Any]) -> None:
+    """<run>/checkpoint/: the search so far (SearchLoop checkpoint hook, after every selection check).
+
+    best_prompt.txt (lowest selection loss so far), current_prompt.txt, history.json (same format as the
+    final <run>/history.json) and state.json. Every file is replaced atomically. To use a stopped run:
+    train.init_prompt=<run>/checkpoint/best_prompt.txt (search=none: readout + evaluation only)."""
+    ck = Path(out) / "checkpoint"
+    atomic_write(ck / "best_prompt.txt", lambda t: t.write_bytes(state["best_prompt"]))
+    atomic_write(ck / "current_prompt.txt", lambda t: t.write_bytes(state["current_prompt"]))
+    init = state["init_select_loss"]
+    hist = ([] if math.isnan(init) else [{"step": -1, "select_loss": init}]) + list(state["history"])
+    atomic_write(ck / "history.json", lambda t: t.write_text(json.dumps(hist, indent=1, default=float)))
+    checks = [(r["select_loss"], r["step"] + 1) for r in state["history"] if "select_loss" in r]
+    best_at = min([(init, 0)] + checks)[1] if checks or not math.isnan(init) else None
+    info = {"steps_done": state["steps_done"], "finished": state["finished"],
+            "best_select_loss": state["best_select_loss"], "best_at_step": best_at,
+            "init_select_loss": init, "stall": state["stall"], "wall_time_s": round(state["wall_time"], 1),
+            "best_prompt_bytes": len(state["best_prompt"]),
+            "prompt_changed": state["best_prompt"] != state.get("init_prompt")}
+    atomic_write(ck / "state.json", lambda t: t.write_text(json.dumps(info, indent=1, default=float)))
+
+
 def _cv_lambda0(readout, extractor: FeatureSource, pop: Population, prompt: bytes, grid) -> float:
     """Set readout.lambda0 by family-grouped CV; returns the held-out-family loss at that lambda0."""
     if not hasattr(readout, "lambda0"):
@@ -173,6 +195,7 @@ def train(cfg: DictConfig) -> Path:
         if schedule is not None:
             summary["search/surrogate_groups"] = list(schedule.groups)
         loop = SearchLoop(optimizer, objective, selector, constraints, logger=run.logger, active_schedule=schedule,
+                          checkpoint=lambda st: write_search_checkpoint(run.out_dir, {**st, "init_prompt": init}),
                           **OmegaConf.to_container(cfg.search.loop, resolve=True))
         result = loop.run(init, run.rng)
         best, history, init_sel = result.best_prompt, result.history, result.init_select_loss

@@ -45,7 +45,8 @@ roles:
 # ---------------------------------------------------------------------------------------------
 # train.py: prompt search (configs/search) + final readout (configs/readout) -> <run>/artifact/
 train:
-  init_prompt: generic_passage  # starting prompt: data/prompts/<name>.txt
+  init_prompt: generic_passage  # starting prompt: data/prompts/<name>.txt, or a path ending in .txt
+                                # (e.g. <run>/checkpoint/best_prompt.txt of a stopped run)
   cv_lambda0: true              # choose readout.lambda0 by family-grouped CV (initial and final prompt)
   n_boot: 1000                  # family-bootstrap resamples for evaluation confidence intervals
   baselines: [mean, log_params] # prompt-free reference metrics in metrics.json (eval/baselines.py); [] = off

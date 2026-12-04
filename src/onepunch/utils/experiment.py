@@ -84,8 +84,11 @@ def load_population(cfg: DictConfig, splits: Sequence[str] | None = None) -> Pop
 
 
 def load_prompt(cfg: DictConfig, name: str) -> bytes:
-    """Read data/prompts/<name>.txt as raw bytes."""
-    return (Path(cfg.paths.prompts) / f"{name}.txt").read_bytes()
+    """Read data/prompts/<name>.txt as raw bytes. A name that ends in .txt is a file path
+    (e.g. <run>/checkpoint/best_prompt.txt of a stopped search)."""
+    name = str(name)
+    path = Path(name) if name.endswith(".txt") else Path(cfg.paths.prompts) / f"{name}.txt"
+    return path.read_bytes()
 
 
 @dataclass

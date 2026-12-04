@@ -259,3 +259,46 @@ def test_random_swap_gpt2_roundtrip_filtering():
         p.decode("utf-8")
         assert tok.encode(p.decode()) != tok.encode(p0.decode())
         assert roundtrip_ok(tok, tok.encode(p.decode()), p)
+
+
+def test_checkpoint_after_every_selection_check():
+    seen = []
+    it = iter([1.0, 0.9, 0.95, 0.8, 0.85])   # init, then checks after steps 2, 4, 6 and the end (7)
+    res = SearchLoop(FixedProposals([b"abc"]), FuncObjective(_loss_of), selector=lambda p: next(it),
+                     steps=7, select_every=2, patience=10,
+                     checkpoint=lambda st: seen.append({**st, "history": list(st["history"])})).run(
+        INIT, np.random.default_rng(0))
+    assert [s["steps_done"] for s in seen] == [0, 2, 4, 6, 7]
+    assert [s["finished"] for s in seen] == [False, False, False, False, True]
+    assert [s["best_select_loss"] for s in seen] == [1.0, 0.9, 0.9, 0.8, 0.8]
+    assert seen[-1]["best_prompt"] == res.best_prompt and seen[-1]["current_prompt"] == res.final_prompt
+    assert len(seen[2]["history"]) == 4 and seen[0]["init_select_loss"] == 1.0
+
+
+def test_checkpoint_failure_does_not_stop_search():
+    def boom(state):
+        raise OSError("disk full")
+    res = SearchLoop(FixedProposals([b"abc"]), FuncObjective(_loss_of), selector=lambda p: 1.0,
+                     steps=3, select_every=1, patience=10, checkpoint=boom).run(INIT, np.random.default_rng(0))
+    assert len(res.history) == 3
+
+
+def test_write_search_checkpoint_and_load_prompt(tmp_path):
+    import json
+    from omegaconf import OmegaConf
+    from onepunch.pipeline import write_search_checkpoint
+    from onepunch.utils.experiment import load_prompt
+    hist = [{"step": 0, "loss": 0.5}, {"step": 1, "loss": 0.4, "select_loss": 0.7}]
+    write_search_checkpoint(tmp_path, {"steps_done": 2, "finished": False, "best_prompt": b"best \xff",
+                                       "best_select_loss": 0.7, "current_prompt": b"cur", "init_select_loss": 0.9,
+                                       "stall": 0, "history": hist, "wall_time": 12.34, "init_prompt": b"init"})
+    ck = tmp_path / "checkpoint"
+    assert (ck / "best_prompt.txt").read_bytes() == b"best \xff"
+    assert (ck / "current_prompt.txt").read_bytes() == b"cur"
+    h = json.loads((ck / "history.json").read_text())
+    assert h[0] == {"step": -1, "select_loss": 0.9} and h[1:] == hist
+    st = json.loads((ck / "state.json").read_text())
+    assert st["steps_done"] == 2 and st["best_at_step"] == 2 and st["prompt_changed"] is True
+    assert not list(ck.glob("*.tmp"))
+    cfg = OmegaConf.create({"paths": {"prompts": str(tmp_path / "nowhere")}})
+    assert load_prompt(cfg, str(ck / "best_prompt.txt")) == b"best \xff"

@@ -1,5 +1,5 @@
 """Show what a train.py run would use, without running it: benchmarks, score source, the
-models of the pool per role (train / monitor / eval), and which weights are already downloaded.
+models of the pool per role (train / eval), and which weights are already downloaded.
 Takes the same overrides as train.py.
 
     python scripts/describe_run.py                    # default config (pool=smoke)
@@ -56,7 +56,7 @@ def main(cfg: DictConfig) -> None:
     print(f"             {len(pool)} models selected, {len(pop)} with all benchmark scores")
 
     used: set[str] = set()
-    for role in ("train", "monitor", "eval"):
+    for role in ("train", "eval"):
         splits = list(cfg.roles.get(role) or [])
         used.update(splits)
         sub = pop.where(splits)

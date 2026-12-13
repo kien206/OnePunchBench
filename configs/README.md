@@ -93,7 +93,9 @@ python scripts/describe_run.py pool=tier_s --models   # ... and every model id
   - `protocol_version`: scores from different evaluation protocols are never mixed.
 - **`roles`**: see above.
 - **`train`**: `init_prompt`, `cv_lambda0`, `n_boot`, `baselines` (`[mean, log_params]`: prompt-free reference
-  metrics written to `metrics.json` as `baseline/<name>/...` and printed by `scripts/report_metrics.py`; `[]` = off).
+  metrics written to `metrics.json` as `baseline/<name>/...` and printed by `scripts/report_metrics.py`; `[]` = off),
+  `eval_pool_ram_gb` (`0`: empty the model pool before the final evaluation and load each evaluation model straight
+  to the GPU; each is used once, and a full pool plus a large testS model ran out of host RAM on 2026-12-09).
 - **`predict`**: `artifact` (required), plus `model_ids` (any HF ids) or `splits` of the pool.
 - **`paths`**: data locations. Override the root with `ONEPUNCH_ROOT`.
 - Experiment scripts add their own options under `exp` (see each script's `EXP_DEFAULTS`). Set them with a leading `+`, e.g. `+exp.splits=[train]`.

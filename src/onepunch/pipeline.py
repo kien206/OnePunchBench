@@ -141,6 +141,21 @@ def write_search_checkpoint(out: Path, state: dict[str, Any]) -> None:
     atomic_write(ck / "state.json", lambda t: t.write_text(json.dumps(info, indent=1, default=float)))
 
 
+def write_metrics(out: Path, summary: dict[str, Any], complete: bool) -> None:
+    """<run>/metrics.json, replaced atomically. Written after the training metrics, after each evaluation
+    split and at the end, so a run killed in the evaluation keeps the splits it finished.
+    `metrics_complete` is false until the last write (all splits and the baselines are in)."""
+    summary["metrics_complete"] = complete
+    atomic_write(Path(out) / "metrics.json", lambda t: t.write_text(json.dumps(summary, indent=1, default=float)))
+
+
+def _shrink_model_pool(source: FeatureSource, capacity_gb: float) -> None:
+    """Lower the host-RAM budget of the source's model pool (if it has one) before the evaluation."""
+    pool = getattr(source, "pool", None)
+    if pool is not None and hasattr(pool, "set_capacity"):
+        pool.set_capacity(capacity_gb)
+
+
 def _cv_lambda0(readout, extractor: FeatureSource, pop: Population, prompt: bytes, grid) -> float:
     """Set readout.lambda0 by family-grouped CV; returns the held-out-family loss at that lambda0."""
     if not hasattr(readout, "lambda0"):
@@ -224,6 +239,10 @@ def train(cfg: DictConfig) -> Path:
         metrics["n_failed"] = 0
         summary.update({f"eval/{name}/{k}": v for k, v in metrics.items()})
         _log_split(name, metrics)
+    write_metrics(run.out_dir, summary, complete=False)
+    # Each evaluation model is used once: the search's full model pool gives no speed here, but its host
+    # copies plus the float32 load of a large model (testS) can exceed the RAM (a run was killed this way).
+    _shrink_model_pool(persistent, float(t.get("eval_pool_ram_gb", 0) or 0))
     scored: dict[str, Population] = {"train": tr}   # per split, the models the prompt predictor was scored on
     for split in dict.fromkeys(roles.eval or []):
         ev = pop.where([split])
@@ -234,9 +253,11 @@ def train(cfg: DictConfig) -> Path:
         except Exception as e:  # e.g. an architecture the backend cannot load yet; the artifact is saved
             log.error("eval %s failed (%s: %s); skipping this split", split, type(e).__name__, e)
             summary[f"eval/{split}/error"] = f"{type(e).__name__}: {e}"
+            write_metrics(run.out_dir, summary, complete=False)
             continue
         summary.update({f"eval/{split}/{k}": v for k, v in metrics.items()})
         _log_split(split, metrics)
+        write_metrics(run.out_dir, summary, complete=False)
     if t.get("baselines"):   # prompt-free reference points on the same models
         base = baseline_metrics(list(t.baselines), tr, scored, lambda: build_readout(cfg.readout), grid,
                                 standardize)
@@ -246,7 +267,7 @@ def train(cfg: DictConfig) -> Path:
                      "  ".join(f"{s} mae={base[f'baseline/{name}/{s}/mae']:.2f} "
                                f"pearson={base[f'baseline/{name}/{s}/pearson']:.3f}"
                                for s in ["train_lofo", *scored]))
-    (run.out_dir / "metrics.json").write_text(json.dumps(summary, indent=1, default=float))
+    write_metrics(run.out_dir, summary, complete=True)
     run.logger.summary(summary)
     run.logger.log_artifact("onepunch_artifact", "model", [art / f for f in
                             ("prompt.txt", "predictor.npz", "config.yaml", "train_models.txt")])

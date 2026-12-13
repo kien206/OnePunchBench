@@ -338,3 +338,17 @@ def test_cyclic_step_pool_active_mask(population, fake_source):
         obj.new_step(rng, active_mask=active)
         assert active[obj._pool].any()
         assert len(obj._pool) <= 10
+
+
+def test_write_metrics_marks_partial_and_complete(tmp_path):
+    import json
+    from onepunch.pipeline import write_metrics
+    summary = {"eval/train/loss": 0.5}
+    write_metrics(tmp_path, summary, complete=False)
+    m = json.loads((tmp_path / "metrics.json").read_text())
+    assert m == {"eval/train/loss": 0.5, "metrics_complete": False}
+    summary["eval/testA/loss"] = np.float64(0.25)     # numpy values are written as floats
+    write_metrics(tmp_path, summary, complete=True)
+    m = json.loads((tmp_path / "metrics.json").read_text())
+    assert m["eval/testA/loss"] == 0.25 and m["metrics_complete"] is True
+    assert not list(tmp_path.glob("*.tmp"))

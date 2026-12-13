@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import logging
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -18,6 +20,18 @@ _Key = tuple[str, str, str, str]
 
 def _key(spec: ModelSpec) -> _Key:
     return (spec.model_id, spec.revision, spec.dtype, spec.loader)
+
+
+def trim_host_heap() -> bool:
+    """Run the garbage collector, then ask glibc to give freed heap pages back to the OS (malloc_trim).
+
+    Freed weights often stay in the heap of the process (RSS does not go down) after many load/evict
+    cycles. Returns False when malloc_trim is not available (no glibc)."""
+    gc.collect()
+    try:
+        return bool(ctypes.CDLL("libc.so.6").malloc_trim(0))
+    except (OSError, AttributeError):
+        return False
 
 
 @dataclass
@@ -147,6 +161,19 @@ class ModelPool:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         self._evict()
+
+    def set_capacity(self, capacity_gb: float) -> None:
+        """Set a new host-RAM budget, evict idle models down to it and give the freed memory back to the OS.
+
+        capacity_gb=0: from now on every model loads straight to the device and is freed on release (no
+        host copy). Use it before a pass where each model is used once (the final evaluation): a full pool
+        gives no speed there but keeps its whole budget in RAM."""
+        before = self.host_bytes
+        self.capacity = int(capacity_gb * 2**30)
+        self._evict()
+        trim_host_heap()
+        log.info("pool: capacity %.1f GB; host copies %.1f -> %.1f GB", capacity_gb, before / 2**30,
+                 self.host_bytes / 2**30)
 
     def clear(self) -> None:
         """Release everything, including host copies."""

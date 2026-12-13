@@ -63,3 +63,30 @@ def test_float32_checkpoint_is_not_compacted(monkeypatch):
     # random float32 weights are not bf16-representable; norm weights (exactly 1.0) are, losslessly
     assert model.model.layers[0].mlp.up_proj.weight.dtype == torch.float32
     assert model.lm_head.weight.dtype == torch.float32
+
+
+def test_set_capacity_zero_empties_pool_and_stops_caching(monkeypatch):
+    """Before the final evaluation the pool is set to 0 GB: idle host copies go, busy models stay,
+    and later models load straight to the device and are freed on release."""
+    monkeypatch.setattr(mp, "load_model", lambda spec, device, attn: _tiny(bf16_checkpoint=False))
+    monkeypatch.setattr(mp, "load_tokenizer", lambda spec: None)
+    a, b, c = (ModelSpec(f"tiny/{n}", dtype="float32") for n in "abc")
+    pool = mp.ModelPool(1.0, "cpu", backend_cls=StubBackend)
+    pool.acquire(a)
+    pool.release(a)
+    pool.acquire(b)                      # busy: must survive the shrink
+    assert pool.host_bytes > 0 and len(pool._entries) == 2
+
+    pool.set_capacity(0)
+    assert list(pool._entries) == [mp._key(b)]
+    pool.release(b)
+    assert pool.host_bytes == 0 and not pool._entries
+
+    pool.acquire(c)
+    assert not pool._entries[mp._key(c)].cached
+    pool.release(c)
+    assert not pool._entries
+
+
+def test_trim_host_heap_does_not_raise():
+    assert mp.trim_host_heap() in (True, False)

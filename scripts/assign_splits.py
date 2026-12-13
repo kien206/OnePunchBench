@@ -1,7 +1,7 @@
 """Assign family, split and surrogate_group to every registry row (deterministic).
 
     python scripts/assign_splits.py                      # uses data/splits.yaml
-Re-run after ingest_archive.py / hf_to_registry.py; the result depends only on the
+Re-run after pull_open_llm_leaderboard.py / hf_to_registry.py; the result depends only on the
 registry content, data/splits.yaml and data/registry/hub_parents.json.
 """
 
@@ -11,13 +11,14 @@ import argparse
 import json
 from pathlib import Path
 
+from onepunch.data import paths
 from onepunch.data.registry import Registry
 from onepunch.data.splits import assign_splits, load_splits_config
 
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--registry", default="data/registry/registry.parquet")
+    ap.add_argument("--registry", default=paths.REGISTRY)
     ap.add_argument("--splits", default="data/splits.yaml")
     ap.add_argument("--hub-parents", default="data/registry/hub_parents.json",
                     help="parent links gathered by hf_to_registry (optional)")

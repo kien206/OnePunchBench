@@ -17,9 +17,9 @@ import yaml
 import onepunch  # noqa: F401,E402  (loads .env: HF_TOKEN, HF_HOME) before huggingface_hub
 from huggingface_hub import HfApi, scan_cache_dir, snapshot_download  # noqa: E402
 
+from onepunch.data import paths  # noqa: E402
 from onepunch.data.registry import Registry, select_pool  # noqa: E402
-
-PATTERNS = ["*.safetensors", "*.safetensors.index.json", "*.json", "tokenizer*", "*.model", "*.txt", "*.tiktoken"]
+from onepunch.data.weights import PATTERNS, planned_bytes as _planned_bytes  # noqa: E402
 
 
 def pool_cfg(pool: str) -> dict:
@@ -31,18 +31,12 @@ def pool_cfg(pool: str) -> dict:
 
 def planned_bytes(api: HfApi, spec) -> int | None:
     """Bytes of the files snapshot_download would fetch; None if the repo has no safetensors."""
-    from fnmatch import fnmatch
-
-    info = api.model_info(spec.model_id, revision=spec.revision, files_metadata=True)
-    files = [(s.rfilename, s.size or 0) for s in info.siblings]
-    if not any(f.endswith(".safetensors") for f, _ in files):
-        return None
-    return sum(sz for f, sz in files if any(fnmatch(f, p) for p in PATTERNS))
+    return _planned_bytes(api, spec.model_id, spec.revision)
 
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--registry", default="data/registry/registry.parquet")
+    ap.add_argument("--registry", default=paths.REGISTRY)
     ap.add_argument("--pool", required=True, help="pool name (configs/pool/<name>.yaml) or yaml path")
     ap.add_argument("--max-gb", type=float, default=None, help="skip models that would exceed this total")
     ap.add_argument("--evict", action="store_true", help="delete the pool's cached revisions instead")

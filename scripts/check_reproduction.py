@@ -11,13 +11,14 @@ import sys
 
 import pandas as pd
 
+from onepunch.data import paths
 from onepunch.data.scores import ScoreTable
 from onepunch.groundtruth.reproduce import compare, summarize
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--scores", default="data/scores/scores.parquet")
+    ap.add_argument("--scores", default=paths.SCORES)
     ap.add_argument("--model-ids", nargs="*")
     ap.add_argument("--z", type=float, default=2.0)
     args = ap.parse_args(argv)

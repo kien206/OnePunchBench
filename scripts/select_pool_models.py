@@ -14,14 +14,15 @@ import argparse
 import hashlib
 from pathlib import Path
 
+from onepunch.data import paths
 from onepunch.data.registry import Registry
 from onepunch.data.scores import ScoreTable
 
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--registry", default="data/registry/registry.parquet")
-    ap.add_argument("--scores", default="data/scores/scores.parquet")
+    ap.add_argument("--registry", default=paths.REGISTRY)
+    ap.add_argument("--scores", default=paths.SCORES)
     ap.add_argument("--max-params-b", type=float, default=2.0)
     ap.add_argument("--min-params-b", type=float, default=None)
     ap.add_argument("--cap-train", type=int, default=6)

@@ -1,5 +1,5 @@
 """Pull the Open LLM Leaderboard v2 archive (HF dataset open-llm-leaderboard/contents) into
-registry.parquet and scores.parquet (source=archive). First step of the data pipeline.
+registry.json and scores.json (source=archive). First step of the data pipeline.
 
     python scripts/pull_open_llm_leaderboard.py                 # download (or reuse the local snapshot)
     python scripts/pull_open_llm_leaderboard.py --refresh       # force a fresh download
@@ -18,6 +18,7 @@ import pandas as pd
 
 
 import onepunch  # noqa: F401,E402  (loads .env: HF_TOKEN, HF_HOME) before huggingface_hub
+from onepunch.data import paths  # noqa: E402
 from onepunch.data.benchmarks import load_benchmarks  # noqa: E402
 from onepunch.data.census import ARCHIVE_REPO, build_registry_and_scores  # noqa: E402
 from onepunch.data.registry import Registry  # noqa: E402
@@ -29,8 +30,8 @@ def main(argv=None) -> None:
     ap.add_argument("--snapshot", default="data/archive/oll_v2_contents.parquet",
                     help="raw archive snapshot (read if it exists and --refresh is not set, else written)")
     ap.add_argument("--refresh", action="store_true", help="re-download from the Hub")
-    ap.add_argument("--registry", default="data/registry/registry.parquet")
-    ap.add_argument("--scores", default="data/scores/scores.parquet")
+    ap.add_argument("--registry", default=paths.REGISTRY)
+    ap.add_argument("--scores", default=paths.SCORES)
     ap.add_argument("--benchmarks", default="data/benchmarks.yaml")
     args = ap.parse_args(argv)
 

@@ -1,4 +1,4 @@
-"""Score models with the lm-eval OLL v2 protocol and append source="ours" rows to scores.parquet.
+"""Score models with the lm-eval OLL v2 protocol and append source="ours" rows to the score table.
 
     python scripts/run_groundtruth.py --pool smoke --dry-run            # print commands only
     python scripts/run_groundtruth.py --model-ids Qwen/Qwen2.5-0.5B     # run + parse
@@ -17,11 +17,12 @@ import yaml
 
 
 import onepunch  # noqa: F401,E402  (loads .env: HF_TOKEN, HF_HOME) before huggingface_hub
+from onepunch.data import paths  # noqa: E402
 from onepunch.data.benchmarks import load_benchmarks  # noqa: E402
 from onepunch.data.registry import Registry, select_pool  # noqa: E402
 from onepunch.data.scores import ScoreTable  # noqa: E402
 from onepunch.groundtruth.lmeval_runner import (  # noqa: E402
-    LmEvalConfig, build_command, find_results, model_dir, parse_results, run_lmeval)
+    LmEvalConfig, build_command, find_results, model_dir, parse_results, run_model)
 
 
 def load_pool_cfg(pool: str) -> dict:
@@ -33,10 +34,10 @@ def load_pool_cfg(pool: str) -> dict:
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--registry", default="data/registry/registry.parquet")
-    ap.add_argument("--scores", default="data/scores/scores.parquet")
-    ap.add_argument("--benchmarks", default="data/benchmarks.yaml")
-    ap.add_argument("--out-dir", default="data/lmeval_runs")
+    ap.add_argument("--registry", default=paths.REGISTRY)
+    ap.add_argument("--scores", default=paths.SCORES)
+    ap.add_argument("--benchmarks", default=paths.BENCHMARKS)
+    ap.add_argument("--out-dir", default=paths.LMEVAL_RUNS)
     ap.add_argument("--pool", help="pool name (configs/pool/<name>.yaml) or yaml path")
     ap.add_argument("--model-ids", nargs="*")
     ap.add_argument("--max-models", type=int)
@@ -62,21 +63,17 @@ def main(argv=None) -> None:
         out = model_dir(spec.model_id, args.out_dir)
         res = find_results(out)
         if res is None:
-            cmd = build_command(spec, chat_template=bool(r["chat_template"]), cfg=cfg)
             if args.dry_run:
-                print(" ".join(cmd))
+                print(" ".join(build_command(spec, chat_template=bool(r["chat_template"]), cfg=cfg)))
                 continue
             if args.parse_only:
                 print(f"no results for {spec.model_id}")
                 continue
-            code = run_lmeval(cmd, log_path=out / "lm_eval.log")
-            if code != 0:
-                print(f"lm-eval failed for {spec.model_id} (exit {code}); see {out / 'lm_eval.log'}")
+            run = run_model(spec, bool(r["chat_template"]), cfg)
+            if run.results is None:
+                print(f"lm-eval failed for {spec.model_id} (exit {run.exit_code}); see {run.log}")
                 continue
-            res = find_results(out)
-            if res is None:
-                print(f"no results json for {spec.model_id}")
-                continue
+            res = run.results
         rows = parse_results(res, spec.model_id, spec.revision, benchmarks)
         table.append(rows)
         n_new += len(rows)

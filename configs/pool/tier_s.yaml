@@ -1,0 +1,13 @@
+# POOL = which models a run loads (training and evaluation models together).
+# What each model is used for is decided by its split + `roles` in config.yaml, not here.
+#   model_list: file(s) of HF ids, relative to the repo root
+#   where:      extra conditions on registry columns (Registry.filter arguments); all must hold
+description: >-
+  Search pool, round 1. Open LLM Leaderboard v2 models: 73 <= 2B (train / testA / testC / calib,
+  scripts/select_pool_models.py, max 6 per training family) + the 17 models of val_round1 (up to 3.8B; now train / testS).
+model_list:
+  - data/models/tier_s_round1.yaml
+  - data/models/val_round1.yaml
+where:
+  on_hub: true
+  max_params_b: 4.0

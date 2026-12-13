@@ -1,0 +1,18 @@
+# GCG with the surrogate hypergradient (formulation, Algorithm 1). Each step: one forward-backward
+# per active-group model in the step pool -> per-position top-k tokens -> n_candidates swaps that
+# round-trip -> exact check on every step model (same as random_swap).
+optimizer:
+  _target_: onepunch.search.gcg.GCG
+  n_candidates: 64
+  top_k: 256                     # shortlist per position (by most negative gradient)
+  n_replace: 1                   # tokens swapped per candidate
+  allowed: printable_ascii       # printable_ascii | all_text
+  oversample: 4                  # sample up to n_candidates * oversample swaps to fill n_candidates after the round-trip filter
+  amp_dtype: null                # e.g. bfloat16: autocast the gradient pass only (exact check stays in backend.dtype)
+surrogate:
+  groups: [qwen2, llama3]        # registry surrogate_group (data/splits.yaml); [qwen2] = one group (T3a)
+  rotate_every: 10               # keep = episodes.redraw_pool_every: a new active group redraws the step pool
+loop: {steps: 200, select_every: 10, patience: 5, log_prompt_every: 10}
+constraints:
+  max_bytes: 2048
+  max_tokens: 1024

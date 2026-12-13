@@ -1,0 +1,14 @@
+# POOL = which models a run loads (training and evaluation models together).
+# What each model is used for is decided by its split + `roles` in config.yaml, not here.
+#   model_list: file(s) of HF ids, relative to the repo root
+#   where:      extra conditions on registry columns (Registry.filter arguments); all must hold
+description: >-
+  Search pool, round 2: the round-1 models (tier_s) plus the model-expansion round
+  (new labs and fine-tunes <= 2B scored with our own lm-eval run, data/models/expansion_r2.yaml).
+model_list:
+  - data/models/tier_s_round1.yaml
+  - data/models/val_round1.yaml
+  - data/models/expansion_r2.yaml
+where:
+  on_hub: true
+  max_params_b: 4.0

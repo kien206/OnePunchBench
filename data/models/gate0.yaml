@@ -1,0 +1,8 @@
+# Gate 0: archive models re-scored with our own lm-eval run (scripts/add_model.py --list data/models/gate0.yaml).
+# check_reproduction.py compares ours vs the archive scores (within 2 SE) before `ours` joins scores.sources.
+# No chat_template / split here: the registry already holds the archive's chat_template column and the family split.
+models:
+  - model_id: Qwen/Qwen2.5-0.5B                    # base, no chat template
+  - model_id: Qwen/Qwen2.5-0.5B-Instruct           # chat template
+  - model_id: HuggingFaceTB/SmolLM2-360M-Instruct  # archive ran it WITHOUT a chat template
+  - model_id: EleutherAI/pythia-1b                 # base, GPT-NeoX (testA family)

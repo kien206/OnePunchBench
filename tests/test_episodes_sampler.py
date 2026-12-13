@@ -3,7 +3,7 @@ import warnings
 import numpy as np
 import pytest
 
-from onepunch.episodes import EpisodeSampler, sample_step_pool
+from onepunch.episodes import EpisodeSampler, build_step_pool_cfg, partition_step_pools, sample_step_pool
 
 
 def _pop(n_fam=12, per_fam=6, n_tok=3):
@@ -115,3 +115,39 @@ def test_step_pool():
         assert mask[p].all() and "f5" in set(fam[p])
     p = sample_step_pool(fam, np.random.default_rng(0), 3, 2)
     assert (p == sample_step_pool(fam, np.random.default_rng(0), 3, 2)).all()
+
+
+def _fam_counts(fam, pools):
+    return {f: [int((fam[p] == f).sum()) for p in pools] for f in sorted(set(fam))}
+
+
+def test_partition_covers_balanced():
+    fam = np.repeat([f"f{i}" for i in range(7)], [1, 2, 3, 4, 5, 6, 9])
+    pools = partition_step_pools(fam, np.random.default_rng(0), 8)
+    assert len(pools) == -(-len(fam) // 8)
+    allidx = np.concatenate(pools)
+    assert sorted(allidx.tolist()) == list(range(len(fam)))
+    sizes = [len(p) for p in pools]
+    assert max(sizes) <= 8 and max(sizes) - min(sizes) <= 1
+    assert all(p.dtype == np.int64 and (np.diff(p) > 0).all() for p in pools)
+    for c in _fam_counts(fam, pools).values():
+        assert max(c) - min(c) <= 1
+
+
+def test_partition_mask_and_determinism():
+    fam, _ = _pop(n_fam=6, per_fam=5)
+    mask = np.arange(len(fam)) % 3 != 0
+    a = partition_step_pools(fam, np.random.default_rng(3), 7, eligible_mask=mask)
+    b = partition_step_pools(fam, np.random.default_rng(3), 7, eligible_mask=mask)
+    assert all((x == y).all() for x, y in zip(a, b)) and len(a) == len(b)
+    assert sorted(np.concatenate(a).tolist()) == np.flatnonzero(mask).tolist()
+    assert partition_step_pools(fam, np.random.default_rng(0), 7, eligible_mask=np.zeros(len(fam), bool)) == []
+
+
+def test_build_step_pool_cfg_mode():
+    base = {"step_families": 2, "step_models_per_family": 3}
+    assert build_step_pool_cfg(base)["mode"] == "random"
+    assert build_step_pool_cfg({**base, "step_pool_mode": "cyclic"})["mode"] == "cyclic"
+    with pytest.raises(ValueError):
+        build_step_pool_cfg({**base, "step_pool_mode": "bogus"})
+    assert build_step_pool_cfg({"step_families": None}) is None

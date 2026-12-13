@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Sequence
 
 import numpy as np
 import torch
 
 from onepunch.episodes.loss import episode_loss, lofo_loss
-from onepunch.episodes.sampler import EpisodeSampler, sample_step_pool
+from onepunch.episodes.sampler import EpisodeSampler, partition_step_pools, sample_step_pool
 from onepunch.readout.base import Readout
 from onepunch.types import Episode, FeatureSource, ModelSpec
+
+log = logging.getLogger(__name__)
 
 
 class EpisodicObjective:
@@ -22,8 +25,11 @@ class EpisodicObjective:
     a step are therefore scored on the same episodes.
 
     models/S/families/tokenizers are aligned arrays over the training models. `step_pool` is
-    None (use all models) or {"n_families", "models_per_family", "redraw_every"}; episodes are drawn
-    inside the pool.
+    None (use all models) or {"n_families", "models_per_family", "redraw_every", "mode"}; episodes are
+    drawn inside the pool. mode "random" (default): independent draws of n_families x models_per_family.
+    mode "cyclic": the models are split by family into pools of <= n_families * models_per_family
+    (`partition_step_pools`) and used in turn, one per redraw event; a new cycle starts when all
+    pools were used, so every model is used once per cycle.
     """
 
     def __init__(self, source: FeatureSource, models: Sequence[ModelSpec], S: np.ndarray,
@@ -38,6 +44,9 @@ class EpisodicObjective:
         self.n_steps = 0
         self._pool: np.ndarray | None = None
         self._pool_key: Any = None
+        self._cycle: list[np.ndarray] = []
+        self._cycle_pos = 0
+        self._warned_fallback = False
         self.rows = np.arange(0)           # global indices of the models used this step
         self.episodes: list[Episode] = []  # indices into `rows`
         self.active: np.ndarray | None = None  # [N] bool, active surrogate group (None: no group)
@@ -53,8 +62,11 @@ class EpisodicObjective:
         else:
             every = int(self.step_pool.get("redraw_every", 10))
             if self._pool is None or self.n_steps % every == 0 or key != self._pool_key:
-                self._pool = sample_step_pool(self.families, rng, self.step_pool["n_families"],
-                                              self.step_pool["models_per_family"], must_include_mask=act)
+                if self.step_pool.get("mode", "random") == "cyclic":
+                    self._pool = self._next_cyclic_pool(rng, act)
+                else:
+                    self._pool = sample_step_pool(self.families, rng, self.step_pool["n_families"],
+                                                  self.step_pool["models_per_family"], must_include_mask=act)
                 self._pool_key = key
             pool = self._pool
         eps = self.sampler.sample(self.families[pool], self.tokenizers[pool], rng,
@@ -68,6 +80,22 @@ class EpisodicObjective:
         self.episodes = [Episode(remap[e.in_idx], remap[e.out_idx], e.tokenizer_disjoint) for e in eps]
         self.active, self.active_tokenizer = act, active_tokenizer
         self.n_steps += 1
+
+    def _next_cyclic_pool(self, rng: np.random.Generator, act: np.ndarray | None) -> np.ndarray:
+        if self._cycle_pos >= len(self._cycle):
+            max_size = int(self.step_pool["n_families"]) * int(self.step_pool["models_per_family"])
+            self._cycle = partition_step_pools(self.families, rng, max_size)
+            self._cycle_pos = 0
+            log.info("new step-pool cycle: %d pools, sizes %s, families per pool %s", len(self._cycle),
+                     [len(p) for p in self._cycle], [len(set(self.families[p].tolist())) for p in self._cycle])
+        pool = self._cycle[self._cycle_pos]
+        self._cycle_pos += 1
+        if act is not None and act.any() and not act[pool].any():
+            pool = np.sort(np.append(pool, rng.choice(np.flatnonzero(act))))
+            if not self._warned_fallback:
+                self._warned_fallback = True
+                log.warning("cyclic step pool had no active surrogate model; added one (pool size %d)", len(pool))
+        return pool
 
     @property
     def step_models(self) -> list[ModelSpec]:

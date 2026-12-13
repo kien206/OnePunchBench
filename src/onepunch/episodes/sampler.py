@@ -180,3 +180,31 @@ def sample_step_pool(families: Sequence, rng: np.random.Generator, n_families: i
             take = [forced_i] + take[:models_per_family - 1]
         picked.extend(int(i) for i in take)
     return np.array(sorted(picked), dtype=np.int64)
+
+
+def partition_step_pools(families: Sequence, rng: np.random.Generator, max_pool_size: int,
+                         eligible_mask: np.ndarray | None = None) -> list[np.ndarray]:
+    """Split the eligible models into `ceil(n / max_pool_size)` disjoint step pools (one cycle).
+
+    Stratified by family: families are visited in random order, the models of each family in
+    random order, and models are dealt to the pools one by one with ONE round-robin counter that
+    continues across families (random start). So pool sizes differ by at most 1, and the counts
+    of any one family differ by at most 1 between pools. Every eligible model is in exactly one
+    pool. Returns sorted int64 index arrays (into `families`), in random order.
+    """
+    fam = np.asarray(families)
+    ok = np.ones(len(fam), bool) if eligible_mask is None else np.asarray(eligible_mask, bool)
+    n = int(ok.sum())
+    if n == 0:
+        return []
+    k = -(-n // int(max_pool_size))
+    fams = sorted(set(fam[ok].tolist()))
+    pools: list[list[int]] = [[] for _ in range(k)]
+    c = int(rng.integers(k))
+    for fi in rng.permutation(len(fams)):
+        idx = np.flatnonzero((fam == fams[fi]) & ok)
+        for i in rng.permutation(idx):
+            pools[c % k].append(int(i))
+            c += 1
+    out = [np.array(sorted(p), dtype=np.int64) for p in pools]
+    return [out[i] for i in rng.permutation(k)]

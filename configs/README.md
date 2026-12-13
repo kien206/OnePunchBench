@@ -26,7 +26,7 @@ The knobs that play the role of "optimizer, learning rate, epochs, early stoppin
 | "Step size" | `search.optimizer` | Candidates per step (`n_candidates`). Each candidate is a single-token swap, so steps are small by design |
 | Epochs / iterations | `search.loop` | `steps` |
 | Early stopping | `search.loop` | `select_every` (check the selection loss, i.e. leave-one-family-out error on train, every N steps) and `patience` (stop after N checks without improvement) |
-| Batch / minibatch | `episodes/*.yaml` | `n_episodes` per step, `n_in`/`n_out` models per episode, `step_families` × `step_models_per_family` models loaded per step, `redraw_pool_every` |
+| Batch / minibatch | `episodes/*.yaml` | `n_episodes` per step, `n_in`/`n_out` models per episode, `step_families` × `step_models_per_family` models loaded per step, `redraw_pool_every`, `step_pool_mode` (`cyclic`: every model once per cycle; `random`) |
 | Regularization | `readout/ridge.yaml` | `lambda0` (λ = λ0·N) and the `cv.lambda0_grid` searched when `train.cv_lambda0=true` |
 | Model size / capacity | `features/*.yaml` | `d` (chunks = features), `l_chunk` (bytes per chunk, so \|p\| ≥ d·l_chunk) |
 | Search constraints | `search.constraints` | `max_bytes` (L_in) and `max_tokens` (n_max) |

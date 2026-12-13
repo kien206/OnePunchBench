@@ -302,3 +302,39 @@ def test_write_search_checkpoint_and_load_prompt(tmp_path):
     assert not list(ck.glob("*.tmp"))
     cfg = OmegaConf.create({"paths": {"prompts": str(tmp_path / "nowhere")}})
     assert load_prompt(cfg, str(ck / "best_prompt.txt")) == b"best \xff"
+
+
+def _cyclic_objective(population, fake_source, every=2):
+    sampler = EpisodeSampler(n_in=4, n_out=2, n_fam_cap=2, rho=0.0, n_episodes=2)
+    sp = {"mode": "cyclic", "n_families": 3, "models_per_family": 3, "redraw_every": every}
+    return EpisodicObjective(
+        fake_source, population.specs, population.S, population.families, population.tokenizers, sampler,
+        RidgeReadout(0.1), standardize_scales(population.S), step_pool=sp)
+
+
+def test_cyclic_step_pool_covers_all_models(population, fake_source):
+    E, k = 2, 5  # 40 models, max 9 -> 5 pools
+    obj = _cyclic_objective(population, fake_source, E)
+    rng = np.random.default_rng(0)
+    pools = []
+    for _ in range(2 * k * E):
+        obj.new_step(rng)
+        pools.append(obj._pool.copy())
+    assert len(obj._cycle) == k
+    for c in range(2):
+        blocks = [pools[(c * k + b) * E:(c * k + b + 1) * E] for b in range(k)]
+        for blk in blocks:
+            assert all((p == blk[0]).all() for p in blk)
+        assert sorted(np.concatenate([blk[0] for blk in blocks]).tolist()) == list(range(40))
+        assert max(len(blk[0]) for blk in blocks) <= 9
+
+
+def test_cyclic_step_pool_active_mask(population, fake_source):
+    obj = _cyclic_objective(population, fake_source, 1)
+    rng = np.random.default_rng(1)
+    active = np.zeros(40, bool)
+    active[3] = True  # a single active model: most pools lack it -> fallback add
+    for _ in range(10):
+        obj.new_step(rng, active_mask=active)
+        assert active[obj._pool].any()
+        assert len(obj._pool) <= 10

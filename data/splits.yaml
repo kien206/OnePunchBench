@@ -1,21 +1,33 @@
-# Family -> split assignment (consumed by onepunch.data.splits / scripts/assign_splits.py).
-# Family = root of the Base Model chain, lowercased, unless merged by `family_aliases`.
-# Patterns are fnmatch globs on the lowercase family name. There is no validation set (2026-11-29): the
-# prompt is selected by leave-one-family-out error on train (search/objective.py, LofoSelector).
-# The calib / testA lists are PROVISIONAL: the E0 census (registry counts per family) finalizes them.
+# Model -> split assignment (consumed by onepunch.data.splits / scripts/assign_splits.py).
 #
-# Rule order (onepunch.data.splits.assign_splits; per-model overrides apply last and win):
-#   0. unscorable -> excluded
-#   1. majority MoE / hybrid / recurrent -> testC (beats every list)
-#   2. family matches a listed pattern -> that split; lists are checked in the order
-#      calib, testS, testB, testA, train (first match wins)
-#   3. family first released after cutoff_date -> testB
-#   4. >= train_min_models hub models -> train, else excluded
+# LINEAGE SPLITS (frozen 2026-12-14, docs/plan_interpolation.md). Main claim = interpolation: predict models of
+# UNSEEN lineages inside the size / architecture range of the train set. A lineage (lab-level model series)
+# is train or test, never both. Do not change the `lineages` lists or `seen_models` after the freeze: the
+# frozen test splits (testI, stress*) depend on them. Never use testI / stress* to choose anything.
+#
+#   family  = lowercased root of the Base Model chain, then `family_aliases`   (the LOFO unit)
+#   lineage = family, then `lineage_aliases` (first match; no match = the family itself)  (the split unit)
+#
+# Rules, in order (onepunch.data.splits._lineage_splits; per-model overrides apply last and win):
+#   unscorable (loader "unsupported*", excluded_archs, merge without a common root) -> excluded
+#   train lineage: params_b > size_max_b -> stressS, else train (MoE / hybrid variants too: arch diversity)
+#   dev lineage   -> dev
+#   test lineage: seen -> dev; MoE / hybrid / recurrent -> stressC; params unknown -> dev;
+#                 params_b > size_max_b -> stressS; family released after cutoff_date -> stressT; else testI
+#   lineage in no list (origin unknown, e.g. a merge whose root was not resolved): seen -> dev;
+#                 MoE / hybrid / recurrent -> stressC; else excluded
+#   ("seen" = in seen_models: its results were looked at before the freeze)
 # `data/split_overrides.yaml` (model_id: split, machine-written by scripts/add_model.py --split)
-# is merged into `overrides` by load_splits_config; the file wins over `overrides` below.
+# is merged into `overrides`; the file wins over `overrides` below.
 
-# Default only: families that no list names and that were first released after this -> testB
-# (the leaderboard was retired then). A family named in any list ignores the cutoff.
+lineages:
+  train: [qwen, llama3, gemma, smollm, granite, smol_llama]
+  test: [mistral, phi, falcon, olmo, internlm, exaone]
+  dev: [tinyllama, pythia, bloom, gpt-neo, stablelm2]
+  size_max_b: 15.0          # bf16 forward pass on one A100 40 GB
+  seen_models: seen_models_2026-12-14.yaml
+
+# a test-lineage family first released after this goes to stressT (time shift)
 cutoff_date: "2025-03-13"
 
 # family_aliases: pattern -> canonical family (e.g. all Llama 3.x lineages are one pretraining family)
@@ -24,7 +36,7 @@ family_aliases:
   "meta-llama/meta-llama-3*": llama3
   "nousresearch/meta-llama-3*": llama3
   "google/gemma-2-*": gemma2
-  # same-recipe size series that appear only in held-out splits
+  # same-recipe size series
   "eleutherai/pythia-*": pythia
   "eleutherai/gpt-neo-*": gpt-neo
   "bigscience/bloom*": bloom
@@ -32,14 +44,59 @@ family_aliases:
   "huggingfacetb/smollm-*": smollm
   "stabilityai/stablelm-2-*": stablelm2
   "internlm/*": internlm
-  # one pretraining lineage each (the per-size / per-version roots fragmented them, and a Phi-3
-  # 4-bit fine-tune had landed in train while other Phi-3 models were held out)
+  # one pretraining lineage each (the per-size / per-version roots fragmented them)
   "microsoft/phi-3*": phi3
   "unsloth/phi-3*": phi3
   "ibm-granite/granite-3.0-2b*": granite3
   "ibm-granite/granite-3.1-2b*": granite3
 
-# held-out architectures: whole family -> testC if the majority of its members match
+# lineage_aliases: family pattern (after family_aliases) -> lineage. Community merges whose name shows
+# the source model are put in that lineage; other merges stay their own (unlisted) lineage.
+lineage_aliases:
+  # --- train lineages
+  "qwen/*": qwen
+  "deepseek-ai/deepseek-r1-distill-qwen-*": qwen
+  "kingnish/depth20-qwen-*": qwen
+  "dnhkng/rys-*": qwen
+  "youngpanda/qwenqwen": qwen
+  "davidau/qwen*": qwen
+  "llama3": llama3
+  "deepseek-ai/deepseek-r1-distill-llama-*": llama3
+  "unsloth/llama-3*": llama3
+  "allenai/llama-3*": llama3
+  "epistemeai/*llama-3*": llama3
+  "cloudyu/llama-3*": llama3
+  "cloudyu/s1-llama-3*": llama3
+  "davidau/*llama*": llama3
+  "davidau/l3.1-*": llama3
+  "gemma2": gemma
+  "google/gemma-*": gemma
+  "google/recurrentgemma-*": gemma
+  "unsloth/gemma-*": gemma
+  "smollm": smollm
+  "huggingfacetb/smollm*": smollm
+  "bee-spoke-data/smol_llama-*": smol_llama
+  "granite3": granite
+  "ibm-granite/*": granite
+  # --- test lineages
+  "mistralai/*": mistral
+  "mistral-community/*": mistral
+  "speakleash/bielik-*": mistral
+  "xclbr7/arcanum-*": mistral
+  "*mixtral*": mistral
+  "*mixtao*": mistral
+  "phi3": phi
+  "microsoft/phi-*": phi
+  "tiiuae/*": falcon
+  "ehristoforu/falcon3-*": falcon
+  "allenai/olmo*": olmo
+  "internlm": internlm
+  "lgai-exaone/*": exaone
+  # --- dev lineages
+  "tinyllama": tinyllama
+  "josephgflowers/tinyllama-*": tinyllama
+
+# MoE / hybrid / recurrent models ("special"): arch patterns, or the registry `moe` flag
 testC:
   archs: ["*Mamba*", "*Jamba*", "*Rwkv*", "*RWKV*", "*Recurrent*", "*Hymba*", "*Zamba*",
           "*Moe*", "*MoE*", "Mixtral*", "Olmoe*", "Dbrx*", "*Lfm2*", "*NemotronH*", "*FalconH1*"]
@@ -49,26 +106,7 @@ testC:
 excluded_archs: ["T5*", "MT5*", "UMT5*", "SwitchTransformers*", "*SequenceClassification",
                  "*RewardModel*", "*CausalRM", "LLMForSequenceRegression", "Qwen2Model", "GemmaModel"]
 
-# (patterns match the family AFTER aliasing)
-# testS: size extrapolation. Families of larger models (2.5B and up), larger than every train model of the
-# search pools (tier_s / tier_s2). A prompt that is no better than log_params here only learned model size.
-# (deepseek-r1-distill-qwen-1.5b, <= 1.8B, is train: listed there.)
-testS: ["deepseek-ai/deepseek-r1-distill-qwen-7b", "deepseek-ai/deepseek-r1-distill-qwen-14b",
-        "deepseek-ai/deepseek-r1-distill-qwen-32b", "phi3", "granite3", "mistralai/mistral-nemo-base-2407"]
-calib: ["microsoft/phi-2", "stablelm2", "google/gemma-2b"]   # stablelm2 / phi-2: tokenizers no train family uses
-testA: ["tiiuae/falcon3-*", "smollm", "allenai/olmo-*", "lgai-exaone/*", "internlm", "pints-ai/*",
-        "tinyllama", "bloom", "pythia", "gpt-neo", "facebook/opt-*", "microsoft/phi-1_5"]
-
-# testB: families released after the leaderboard was retired, listed by name (these also match a testA
-# pattern below, e.g. allenai/olmo-*; testB is checked first). OLMo-2 7B (1124) stays testA.
-testB: ["allenai/olmo-2-0425-*", "lgai-exaone/exaone-4.0-*", "baidu/ernie-4.5-*", "tencent/hunyuan-*",
-        "facebook/mobilellm-r1-*"]
-
-# train: families named here are train although they are young (Qwen3, Gemma-3) and may have few models.
-# (Qwen2.5 Coder / Math sizes need no entry: their Hub base_model chain ends in the Qwen2.5 families.)
-train: ["qwen/qwen3-*", "google/gemma-3-*", "deepseek-ai/deepseek-r1-distill-qwen-1.5b"]
-
-# every other family is "train" if it has at least this many non-gated-out hub models (on_hub != False)
+# (family rule only, not used with `lineages`) min hub models for a train family
 train_min_models: 3
 
 # surrogate groups: group name -> reference models; the tokenizer hash of the first reference

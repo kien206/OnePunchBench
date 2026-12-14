@@ -25,7 +25,8 @@ import numpy as np
 REGISTRY_COLUMNS: tuple[str, ...] = (
     "model_id",          # HF repo id, e.g. "Qwen/Qwen2.5-0.5B-Instruct"
     "revision",          # HF commit sha or "main"
-    "family",            # root base model of the lineage; the split unit
+    "family",            # root base model (after family_aliases); the LOFO unit
+    "lineage",           # lab-level model series (after lineage_aliases); the split unit since 2026-12-14
     "root_model",        # HF id of the root pretrained model
     "parents",           # list[str] of direct parents (fine-tune / merge sources)
     "tokenizer_hash",    # onepunch.utils.hashing.tokenizer_hash
@@ -41,7 +42,7 @@ REGISTRY_COLUMNS: tuple[str, ...] = (
     "chat_template",     # bool, lm-eval ground truth uses the chat template (archive column)
     "on_hub",            # bool, weights still downloadable
     "tier",              # "S" (search, <= ~2-4B) | "R" (readout/eval only)
-    "split",             # "train" | "calib" | "testA" | "testB" | "testC" | "testS" | "excluded" ("val": retired)
+    "split",             # see SPLITS
     "surrogate_group",   # str | None, e.g. "qwen2" -- only for train models used for gradients
 )
 
@@ -58,8 +59,13 @@ SCORE_COLUMNS: tuple[str, ...] = (
     "date",              # ISO date the score was produced
 )
 
-#: "val" is retired (2026-11-29): no role uses it; kept so that old registries stay readable.
-SPLITS: tuple[str, ...] = ("train", "val", "calib", "testA", "testB", "testC", "testS", "excluded")
+#: Lineage splits (2026-12-14, data/splits.yaml `lineages:`): train | testI (frozen interpolation test) |
+#: stressS (larger than size_max_b) | stressC (MoE / hybrid / recurrent) | stressT (released after the cutoff) |
+#: dev (already evaluated, or a lineage kept for development; never used for claims) | excluded.
+#: Family splits (before 2026-12-14): calib, testA, testB, testC, testS; "val" retired 2026-11-29.
+#: All names stay valid so that old registries and runs stay readable.
+SPLITS: tuple[str, ...] = ("train", "testI", "stressS", "stressC", "stressT", "dev", "excluded",
+                           "val", "calib", "testA", "testB", "testC", "testS")
 
 
 @dataclass(frozen=True)

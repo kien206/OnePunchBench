@@ -4,7 +4,7 @@ Takes the same overrides as train.py.
 
     python scripts/describe_run.py                    # default config (pool=smoke)
     python scripts/describe_run.py pool=tier_s
-    python scripts/describe_run.py pool=tier_r roles.eval=[testA] --models   # also list every model
+    python scripts/describe_run.py pool=tier_r roles.eval=[dev] --models   # also list every model
 """
 
 from __future__ import annotations

@@ -15,7 +15,7 @@ from onepunch.types import REGISTRY_COLUMNS, ModelSpec
 
 KEY = ["model_id", "revision"]
 _BOOL = ("moe", "merged", "trust_remote_code", "chat_template", "on_hub")
-_STR = ("model_id", "revision", "family", "root_model", "tokenizer_hash", "arch",
+_STR = ("model_id", "revision", "family", "lineage", "root_model", "tokenizer_hash", "arch",
         "release_date", "dtype", "loader", "tier", "split", "surrogate_group")
 
 
@@ -25,8 +25,15 @@ def _is_null(v: Any) -> bool:
     return v is None or (isinstance(v, float) and np.isnan(v)) or v is pd.NA
 
 
+# columns added after files were written; a file without them loads with nulls
+_OPTIONAL = ("lineage",)
+
+
 def _coerce(df: pd.DataFrame) -> pd.DataFrame:
     """Validate columns and normalize dtypes (nullable bool/int so parquet round-trips)."""
+    for c in _OPTIONAL:
+        if c not in df.columns:
+            df = df.assign(**{c: None})
     missing = [c for c in REGISTRY_COLUMNS if c not in df.columns]
     extra = [c for c in df.columns if c not in REGISTRY_COLUMNS]
     if missing or extra:
@@ -101,7 +108,8 @@ class Registry:
             if doc.get("schema") != REGISTRY_SCHEMA:
                 raise ValueError(f"{path}: unexpected schema {doc.get('schema')!r}")
             rows = doc["models"]
-            return cls(pd.DataFrame({c: [r[c] for r in rows] for c in REGISTRY_COLUMNS}))
+            return cls(pd.DataFrame({c: [r.get(c) for r in rows] if c in _OPTIONAL else [r[c] for r in rows]
+                                     for c in REGISTRY_COLUMNS}))
         if path.suffix == ".parquet":
             return cls(pd.read_parquet(path))
         raise ValueError(f"unsupported registry format {path.suffix!r} (use .json or .parquet)")

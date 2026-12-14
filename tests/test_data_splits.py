@@ -140,9 +140,11 @@ def test_canonical_family_and_real_config():
     assert canonical_family("Meta-Llama/Llama-3.2-1B", {"meta-llama/llama-3*": "llama3"}) == "llama3"
     assert canonical_family("Qwen/Qwen2.5-0.5B") == "qwen/qwen2.5-0.5b"
     cfg = load_splits_config("data/splits.yaml")
-    assert {"calib", "testB", "testA", "train", "cutoff_date"} <= set(cfg)
-    listed = [p for k in ("val", "calib", "testS", "testB", "testA", "train") for p in cfg.get(k) or []]
+    assert {"lineages", "lineage_aliases", "cutoff_date"} <= set(cfg)
+    lin = cfg["lineages"]
+    listed = [p for k in ("train", "test", "dev") for p in lin[k]]
     assert len(listed) == len(set(listed))
+    assert len(lin["seen_models"]) > 100 and "Qwen/Qwen2.5-0.5B" in lin["seen_models"]  # file was read
 
 
 def test_listed_train_and_testb_beat_the_cutoff(df):
@@ -197,3 +199,75 @@ def test_override_file_is_merged(tmp_path, df):
     out = assign_splits(df, {**CFG, "overrides": cfg["overrides"]}).set_index("model_id")["split"]
     assert out["org1/model1-1"] == "testA" and out["org1/model1-2"] == "calib" and out["org2/model2-1"] == "val"
     assert out["org1/model1-0"] == "train"
+
+
+# ---- lineage rule (2026-12-14) ----
+
+LCFG = {
+    "cutoff_date": "2025-03-13",
+    "testC": {"archs": ["*Mamba*", "*Moe*"], "use_moe_flag": True},
+    "excluded_archs": ["T5*"],
+    "lineage_aliases": {"org0/*": "linT", "org1/*": "linT", "org2/*": "linX", "org3/*": "linX", "org4/*": "linD"},
+    "lineages": {"train": ["linT"], "test": ["linX"], "dev": ["linD"], "size_max_b": 15.0,
+                 "seen_models": ["Org2/Model2-1"]},
+    "surrogates": {"grpA": ["org0/model0-0"]},
+    "overrides": {},
+}
+
+
+def test_lineage_rule(df):
+    d = df.copy()
+    _set(d, "org0/model0-1", params_b=30.0)                   # train lineage, large -> stressS
+    _set(d, "org0/model0-2", arch="MambaForCausalLM")         # train lineage, hybrid -> still train
+    _set(d, "org3/model3-1", params_b=30.0)                   # test lineage, large -> stressS
+    _set(d, "org3/model3-2", arch="MambaForCausalLM")         # test lineage, hybrid -> stressC
+    _set(d, "org3/model3-3", params_b=float("nan"))           # test lineage, size unknown -> dev
+    _set(d, "org5/model5-0", arch="FooMoeForCausalLM")        # no lineage, MoE -> stressC
+    d.loc[d["model_id"].str.startswith("org2"), "release_date"] = "2025-06-01"  # test family after the cutoff
+    out = assign_splits(d, LCFG)
+    assert list(out.columns) == list(df.columns)
+    o = out.set_index("model_id")
+    assert set(o.loc[o.index.str.startswith("org0"), "lineage"]) == {"linT"}
+    assert o.loc["org0/model0-0", "split"] == "train" and o.loc["org0/model0-2", "split"] == "train"
+    assert o.loc["org0/model0-1", "split"] == "stressS"
+    assert (o.loc[o.index.str.startswith("org1"), "split"] == "train").all()
+    assert o.loc["org2/model2-1", "split"] == "dev"         # seen (id matched case-insensitively)
+    assert o.loc["org2/model2-0", "split"] == "stressT"     # family released after the cutoff
+    assert o.loc["org3/model3-0", "split"] == "testI"
+    assert o.loc["org3/model3-1", "split"] == "stressS"
+    assert o.loc["org3/model3-2", "split"] == "stressC"
+    assert o.loc["org3/model3-3", "split"] == "dev"
+    assert (o.loc[o.index.str.startswith("org4"), "split"] == "dev").all()
+    assert o.loc["org5/model5-0", "split"] == "stressC"
+    assert (o.loc[o.index.str.startswith("org5") & (o.index != "org5/model5-0"), "split"] == "excluded").all()
+    assert o.loc["org5/model5-1", "lineage"] == "org5/model5-0"   # no alias: lineage = family
+    # a lineage is never both train and test; only train models get surrogate groups
+    lin_split = out.groupby("lineage")["split"].agg(set)
+    assert not (lin_split["linT"] & {"testI", "stressT", "stressC"})
+    assert out.loc[out["split"] != "train", "surrogate_group"].isna().all()
+    # deterministic and idempotent
+    pd.testing.assert_frame_equal(out, assign_splits(out, LCFG))
+
+
+def test_lineage_lists_must_not_overlap(df):
+    bad = {**LCFG, "lineages": {**LCFG["lineages"], "dev": ["linT"]}}
+    with pytest.raises(ValueError, match="more than one list"):
+        assign_splits(df, bad)
+
+
+def test_seen_models_file_is_read(tmp_path):
+    (tmp_path / "seen.yaml").write_text("models:\n  - a/b\n  - c/d\n")
+    (tmp_path / "splits.yaml").write_text("lineages: {train: [x], test: [y], seen_models: seen.yaml}\n")
+    assert load_splits_config(tmp_path / "splits.yaml")["lineages"]["seen_models"] == ["a/b", "c/d"]
+
+
+def test_registry_without_lineage_column_loads(tmp_path):
+    import json
+
+    from onepunch.data.registry import Registry
+    from onepunch.types import REGISTRY_COLUMNS
+    row = {c: None for c in REGISTRY_COLUMNS if c != "lineage"}
+    row.update(model_id="a/b", revision="main", parents=[], split="train")
+    (tmp_path / "r.json").write_text(json.dumps({"schema": "onepunch.registry/1", "models": [row]}))
+    reg = Registry.load(tmp_path / "r.json")
+    assert "lineage" in reg.df.columns and reg.df["lineage"].isna().all()

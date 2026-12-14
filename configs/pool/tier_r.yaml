@@ -8,4 +8,4 @@ description: >-
 where:
   on_hub: true
   max_params_b: 14.0
-  split: [train, calib, testA, testB, testC, testS]   # i.e. everything except "excluded"
+  split: [train, dev, testI, stressS, stressC, stressT]   # i.e. everything except "excluded"

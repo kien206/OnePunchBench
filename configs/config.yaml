@@ -23,24 +23,23 @@ scores:
   protocol_version: oll_v2  # never mix scores from different evaluation protocols
 
 # ---------------------------------------------------------------------------------------------
-# WHO does what. Every model has one split, assigned per family by scripts/assign_splits.py
-# (rules in data/splits.yaml). The pool (configs/pool/*.yaml) says which models are loaded;
-# `roles` says which splits of the pool are used for what. Models without all benchmark scores
-# are dropped.
+# WHO does what. Every model has one split, assigned per LINEAGE by scripts/assign_splits.py
+# (rules in data/splits.yaml, frozen 2026-12-14). The pool (configs/pool/*.yaml) says which models are
+# loaded; `roles` says which splits of the pool are used for what. Models without all scores are dropped.
 #   train     search episodes + final readout. The prompt is selected by leave-one-family-out error
 #             on these models (there is no validation set)
-#   calib     error bars only (+ an unseen tokenizer)
-#   testA     held-out archive families of the same era
-#   testB     families released after the leaderboard closed (2025-03-13); needs stage-2 scores
-#             (source ours), so only tier_s2 has it
-#   testC     held-out architectures (MoE, hybrid, recurrent)
-#   testS     families of larger models (2.5B and up; larger than every train model of tier_s / tier_s2):
-#             size extrapolation. A prompt
-#             that is no better than log_params here only learned model size
-#   excluded  unusable (mixed-root merges, unsupported architectures, families < 3 models)
+#   dev       models already evaluated before the freeze, and dev-only lineages: free for development,
+#             never for claims
+#   testI     FROZEN interpolation test: unseen lineages, dense, <= 15B (main claim)
+#   stressS   FROZEN stress test: larger than 15B (train lineages and test lineages)
+#   stressC   FROZEN stress test: MoE / hybrid / recurrent models of test or unknown lineages
+#   stressT   FROZEN stress test: test-lineage families released after 2025-03-13 (empty for now)
+#   excluded  unusable (mixed-root merges, unsupported architectures, lineage unknown)
+# The frozen splits are evaluated ONLY for final results: pass them explicitly, e.g.
+#   roles.eval=[dev,testI,stressS,stressC]. Old runs used train / calib / testA / testB / testC / testS.
 roles:
   train: [train]
-  eval: [testA, testB, testC, testS, calib]    # scored once at the end of train.py
+  eval: [dev]    # scored once at the end of train.py
 
 # ---------------------------------------------------------------------------------------------
 # train.py: prompt search (configs/search) + final readout (configs/readout) -> <run>/artifact/
@@ -49,7 +48,8 @@ train:
                                 # (e.g. <run>/checkpoint/best_prompt.txt of a stopped run)
   cv_lambda0: true              # choose readout.lambda0 by family-grouped CV (initial and final prompt)
   n_boot: 1000                  # family-bootstrap resamples for evaluation confidence intervals
-  baselines: [mean, log_params] # prompt-free reference metrics in metrics.json (eval/baselines.py); [] = off
+  baselines: [mean, log_params, meta]  # prompt-free reference metrics in metrics.json (eval/baselines.py); [] = off
+  baseline_meta_columns: [log_params, instruct, base_year]  # columns of the `meta` baseline (features/metadata.py)
   eval_pool_ram_gb: 0           # model-pool budget (GB host RAM) for the final evaluation; 0 = empty the
                                 # pool first, then load each model straight to the GPU (each is used once)
 

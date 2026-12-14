@@ -48,8 +48,7 @@ train:
                                 # (e.g. <run>/checkpoint/best_prompt.txt of a stopped run)
   cv_lambda0: true              # choose readout.lambda0 by family-grouped CV (initial and final prompt)
   n_boot: 1000                  # family-bootstrap resamples for evaluation confidence intervals
-  baselines: [mean, log_params, meta]  # prompt-free reference metrics in metrics.json (eval/baselines.py); [] = off
-  baseline_meta_columns: [log_params, instruct, base_year]  # columns of the `meta` baseline (features/metadata.py)
+  baselines: [mean, log_params] # prompt-free reference metrics in metrics.json (eval/baselines.py); [] = off
   eval_pool_ram_gb: 0           # model-pool budget (GB host RAM) for the final evaluation; 0 = empty the
                                 # pool first, then load each model straight to the GPU (each is used once)
 

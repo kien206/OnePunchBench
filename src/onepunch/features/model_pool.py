@@ -11,7 +11,7 @@ from typing import Any
 
 import torch
 
-from onepunch.features.hf_backend import HFBackend, load_model, load_tokenizer
+from onepunch.features.hf_backend import HFBackend, load_model, load_tokenizer, torch_dtype
 from onepunch.types import ModelSpec
 
 log = logging.getLogger(__name__)
@@ -78,14 +78,38 @@ class ModelPool:
     def host_bytes(self) -> int:
         return sum(e.nbytes for e in self._entries.values() if e.cached)
 
-    def _evict(self) -> None:
+    def _evict(self, reserve: int = 0) -> int:
+        """Evict idle models, least recently used first, until host copies + `reserve` fit the budget.
+
+        Returns the number of evicted models."""
+        n = 0
         for k in list(self._entries):
-            if self.host_bytes <= self.capacity:
-                return
+            if self.host_bytes + reserve <= self.capacity:
+                break
             e = self._entries[k]
             if e.backend is None and e.cached:  # idle
                 del self._entries[k]
+                n += 1
                 log.info("pool: evicted %s", k[0])
+        return n
+
+    def _load_reserve(self, spec: ModelSpec) -> int:
+        """Estimated host bytes at the peak of loading `spec` to the CPU: the loaded weights in spec.dtype,
+        plus the bf16 host copies that `_host_copies` makes while the float32 weights still exist.
+        0 when the parameter count is unknown (then nothing is evicted before the load)."""
+        if not spec.params_b or spec.params_b <= 0:
+            return 0
+        width = torch.empty(0, dtype=torch_dtype(spec.dtype)).element_size()
+        extra = 2 if self.compact_host and width == 4 else 0
+        return int(spec.params_b * 1e9 * (width + extra))
+
+    def _make_room(self, spec: ModelSpec) -> None:
+        """RAM fix D: evict BEFORE a new model loads, so the pool stays within its budget during the load
+        (before, it evicted only after the load and went over the budget by the size of the new model).
+        Freed heap pages go back to the OS (malloc_trim) before the large allocation of the load."""
+        reserve = self._load_reserve(spec)
+        if reserve and self._evict(reserve):
+            trim_host_heap()
 
     def _host_copies(self, model: Any) -> list[torch.Tensor]:
         """Host tensor per parameter/buffer; lossless bf16 copies of float32 parameters if compact_host."""
@@ -118,6 +142,7 @@ class ModelPool:
                 model = load_model(spec, self.device, self.backend_kwargs.get("attn_implementation", "sdpa"))
                 e = _Entry(model, tok, [], [], 0, cached=False)
             else:
+                self._make_room(spec)
                 model = load_model(spec, "cpu", self.backend_kwargs.get("attn_implementation", "sdpa"))
                 tensors = list(model.parameters()) + list(model.buffers())
                 host = self._host_copies(model)

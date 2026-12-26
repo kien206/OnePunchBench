@@ -22,6 +22,10 @@ cd "$(dirname "$0")"
 # Python of the project's conda env.
 PY=/media/volume/DoubleSteeringLLM/miniconda3/envs/onepunch/bin/python
 
+# glibc malloc arenas: 2 limits heap fragmentation from the many model load/evict cycles (RAM fix C).
+# Override from the shell: MALLOC_ARENA_MAX=8 ./run_train.sh
+export MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}
+
 # Which models are loaded: a file in configs/pool/ (smoke = 12 tiny models, tier_s = search pool).
 # Train / test membership comes from each model's split (data/splits.yaml) and `roles`.
 POOL=tier_s2

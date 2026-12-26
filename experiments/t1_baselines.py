@@ -1,4 +1,4 @@
-"""T1: does a fixed prompt say more than model size? (docs/initial_plan.md, Gate 1)
+"""T1: does a fixed prompt say more than model size? (.claude-plans/initial_plan.md, Gate 1)
 
 Leave-one-family-out ridge on fixed-prompt baselines, scored with the same readout:
   1. log parameter count alone            4. random bytes / random tokens (d)

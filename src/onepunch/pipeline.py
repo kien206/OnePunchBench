@@ -34,11 +34,13 @@ from onepunch.eval.lofo import FittedPredictor, fit_predictor, lofo_predict
 from onepunch.eval.metrics import mean_pearson, mean_spearman, standardized_mse, summarize
 from onepunch.features import build_feature_source
 from onepunch.features.hf_backend import load_tokenizer
-from onepunch.readout import build_readout, lambda0_grid
+from onepunch.features.meta import AugmentedSource, ScaledTailReadout, meta_table
+from onepunch.readout import build_readout, lambda0_grid, meta_columns
+from onepunch.readout.ridge import RidgeReadout
 from onepunch.search import (GCG, EpisodicObjective, LofoSelector, SearchLoop, build_active_schedule,
                              build_constraints, build_optimizer)
 from onepunch.types import FeatureSource, ModelSpec
-from onepunch.utils.experiment import Population, load_population, load_prompt, start_run
+from onepunch.utils.experiment import Population, load_population, load_prompt, split_holdout, start_run
 
 log = logging.getLogger(__name__)
 
@@ -149,6 +151,27 @@ def write_metrics(out: Path, summary: dict[str, Any], complete: bool) -> None:
     atomic_write(Path(out) / "metrics.json", lambda t: t.write_text(json.dumps(summary, indent=1, default=float)))
 
 
+def write_predictions(out: Path, split: str, pop: Population, preds: dict[str, np.ndarray]) -> Path:
+    """<run>/predictions/<split>.csv, replaced atomically: one row per (model, predictor).
+
+    Columns: model_id, family, lineage, predictor, pred/<bench>..., true/<bench>.... `preds` maps a
+    predictor name (prompt, mean, log_params) to its [N, K] scores, aligned with `pop`."""
+    frames = []
+    for name, pred in preds.items():
+        pred = np.clip(np.asarray(pred, dtype=float), 0.0, 1.0)
+        df = pd.DataFrame({"model_id": pop.model_ids, "family": list(pop.families),
+                           "lineage": list(pop.lineages), "predictor": name})
+        for k, b in enumerate(pop.benchmarks):
+            df[f"pred/{b}"] = pred[:, k]
+        for k, b in enumerate(pop.benchmarks):
+            df[f"true/{b}"] = pop.S[:, k]
+        frames.append(df)
+    df = pd.concat(frames, ignore_index=True)
+    path = Path(out) / "predictions" / f"{split}.csv"
+    atomic_write(path, lambda t: df.to_csv(t, index=False))
+    return path
+
+
 def _shrink_model_pool(source: FeatureSource, capacity_gb: float) -> None:
     """Lower the host-RAM budget of the source's model pool (if it has one) before the evaluation."""
     pool = getattr(source, "pool", None)
@@ -156,12 +179,28 @@ def _shrink_model_pool(source: FeatureSource, capacity_gb: float) -> None:
         pool.set_capacity(capacity_gb)
 
 
-def _cv_lambda0(readout, extractor: FeatureSource, pop: Population, prompt: bytes, grid) -> float:
-    """Set readout.lambda0 by family-grouped CV; returns the held-out-family loss at that lambda0."""
+def select_group_labels(pop: Population, mode: str) -> np.ndarray:
+    """Labels of the held-out groups of the selection (LOFO selector, lambda0 CV, train_lofo):
+    `family` (default) or `lineage` (stricter: families of one pretraining line stay together)."""
+    if mode == "family":
+        return np.asarray(pop.families)
+    if mode == "lineage":
+        return np.asarray(pop.lineages).astype(str)
+    raise SystemExit(f"train.select_groups must be 'family' or 'lineage', got {mode!r}")
+
+
+def _cv_lambda0(readout, extractor: FeatureSource, pop: Population, prompt: bytes, grid,
+                groups: Sequence | None = None) -> float:
+    """Set readout.lambda0 by grouped CV (groups: default the families); returns the held-out-group loss
+    at that lambda0."""
     if not hasattr(readout, "lambda0"):
         return math.nan
     Phi = extractor.features(pop.specs, [prompt])[:, 0]
-    readout.lambda0, table = select_lambda0(Phi, pop.S, pop.families, grid)
+    factory = RidgeReadout
+    if isinstance(readout, ScaledTailReadout):   # same column scaling as the final readout
+        factory = lambda lambda0: ScaledTailReadout(RidgeReadout(lambda0=lambda0), readout.m)  # noqa: E731
+    readout.lambda0, table = select_lambda0(Phi, pop.S, pop.families if groups is None else groups, grid,
+                                            readout_factory=factory)
     log.info("lambda0 = %g (CV mse: %s)", readout.lambda0, {k: round(v, 4) for k, v in table.items()})
     return table[readout.lambda0]
 
@@ -172,6 +211,12 @@ def train(cfg: DictConfig) -> Path:
     t, roles = cfg.train, cfg.roles
     pop = load_population(cfg)
     tr = pop.where(roles.train)
+    xf: Population | None = None
+    holdout = [str(x) for x in (t.get("holdout_lineages") or [])]
+    if holdout:   # cross-fit fold: these lineages take no part in search, readout or lambda0 CV
+        tr, xf = split_holdout(tr, holdout)
+        log.info("crossfit: held out lineages %s: %d models (%d families); kept %d models",
+                 holdout, len(xf), len(set(xf.families)), len(tr))
     if len(set(tr.families)) < 2:
         raise SystemExit(f"need >= 2 training families, got {len(set(tr.families))} (pool={cfg.pool})")
     log.info("train: %d models / %d families", len(tr), len(set(tr.families)))
@@ -181,7 +226,24 @@ def train(cfg: DictConfig) -> Path:
     source = build_feature_source(cfg, persist=False,     # search candidates -> memory only;
                                   share_with=persistent)  # one model pool = one RAM budget
     readout, grid = build_readout(cfg.readout), lambda0_grid(cfg.readout)
-    lofo = _cv_lambda0(readout, persistent, tr, init, grid) if t.cv_lambda0 else math.nan
+    # Optional readout-side switches (all off by default = the unchanged pipeline)
+    mcols, shape = meta_columns(cfg.readout), bool(cfg.features.get("shape", False))
+    meta_all: dict[str, np.ndarray] = {}
+    zscore = bool(OmegaConf.to_container(cfg.readout, resolve=True).get("zscore_prompt", False))
+    if mcols or shape or zscore:
+        if cfg.search.get("optimizer") is not None:
+            raise SystemExit("readout.meta_columns / features.shape / readout.zscore_prompt work with search=none only")
+        if mcols:
+            tab = meta_table(Registry.load(cfg.paths.registry).df, pop.model_ids, mcols)
+            meta_all = {mid: row for mid, row in zip(pop.model_ids, tab)}
+        persistent = AugmentedSource(persistent, meta_all, shape)
+        if mcols or zscore:   # z-score the metadata (and the prompt columns if zscore_prompt) on training rows
+            readout = ScaledTailReadout(readout, len(mcols) + (int(persistent.inner.d) if zscore else 0))
+        log.info("readout switches: meta_columns=%s shape=%s zscore_prompt=%s", mcols, shape, zscore)
+    groups = select_group_labels(tr, str(t.get("select_groups", "family")))
+    if str(t.get("select_groups", "family")) != "family":
+        log.info("selection groups: %s (%d groups)", t.select_groups, len(set(groups.tolist())))
+    lofo = _cv_lambda0(readout, persistent, tr, init, grid, groups) if t.cv_lambda0 else math.nan
     sigma = standardize_scales(tr.S, bool(cfg.episodes.standardize))
 
     optimizer = build_optimizer(cfg.search)
@@ -189,6 +251,8 @@ def train(cfg: DictConfig) -> Path:
     init_sel = math.nan
     summary: dict[str, Any] = {"n_train_models": len(tr), "n_train_families": len(set(tr.families)),
                                "lambda0/init": getattr(readout, "lambda0", None)}
+    if holdout:
+        summary.update({"crossfit/holdout_lineages": holdout, "n_xfit_models": len(xf)})
     if optimizer is None:
         log.info("search=none: fixed-prompt training (readout only)")
         best = init
@@ -200,7 +264,7 @@ def train(cfg: DictConfig) -> Path:
         objective = EpisodicObjective(source, tr.specs, tr.S, tr.families, tr.tokenizers,
                                       EpisodeSampler.from_cfg(cfg.episodes), readout, sigma,
                                       step_pool=build_step_pool_cfg(cfg.episodes), weights=weights)
-        selector = LofoSelector(source, tr.specs, tr.S, tr.families, readout, sigma, weights)
+        selector = LofoSelector(source, tr.specs, tr.S, groups, readout, sigma, weights)
         reps = {tok: s for tok, s in zip(pop.tokenizers, pop.specs)}   # one model per tokenizer
         constraints = build_constraints(cfg.search, int(cfg.features.d) * int(cfg.features.get("l_chunk", 0)),
                                         [load_tokenizer(s) for s in reps.values()])
@@ -217,13 +281,14 @@ def train(cfg: DictConfig) -> Path:
         summary.update({"select/init_loss": init_sel, "select/best_loss": result.best_select_loss,
                         "train/best_step_loss": result.best_step_loss, "stopped_early": len(history) < loop.steps})
         if t.cv_lambda0:   # formulation: lambda0 re-selected for p*
-            lofo = _cv_lambda0(readout, persistent, tr, best, grid)
+            lofo = _cv_lambda0(readout, persistent, tr, best, grid, groups)
 
     Phi = persistent.features(tr.specs, [best])[:, 0]
     meta = {"d": int(persistent.d), "features_cfg": OmegaConf.to_container(cfg.features, resolve=True),
             "prefix": str(cfg.features.get("prefix", "")), "l_chunk": int(cfg.features.get("l_chunk", 0)),
             "dtype": cfg.backend.dtype, "benchmarks": tr.benchmarks, "readout": cfg.readout.get("_target_"),
-            "lambda0": getattr(readout, "lambda0", None), "score_sources": list(cfg.scores.sources)}
+            "lambda0": getattr(readout, "lambda0", None), "meta_columns": mcols, "shape": shape, "zscore_prompt": zscore,
+            "score_sources": list(cfg.scores.sources)}
     predictor = fit_predictor(Phi, tr.S, readout, bool(cfg.episodes.standardize), meta=meta)
     art = save_artifact(run.out_dir / "artifact", best, predictor, cfg, tr.model_ids)
     init_rec = [] if math.isnan(init_sel) else [{"step": -1, "select_loss": init_sel}]  # step -1: initial prompt
@@ -233,8 +298,11 @@ def train(cfg: DictConfig) -> Path:
                     "lambda0/final": getattr(readout, "lambda0", None), "train/lofo_loss": lofo})
     # training metrics: in-sample fit of the final readout, and leave-one-family-out predictions
     standardize = bool(cfg.episodes.standardize)
+    prompt_preds: dict[str, tuple[Population, np.ndarray]] = {}   # split -> (scored models, prompt predictions)
     for name, pred in (("train", predictor.predict(Phi)),
-                       ("train_lofo", lofo_predict(Phi, tr.S, tr.families, readout, standardize))):
+                       ("train_lofo", lofo_predict(Phi, tr.S, groups, readout, standardize))):
+        prompt_preds[name] = (tr, pred)
+        write_predictions(run.out_dir, name, tr, {"prompt": pred})
         metrics = prediction_metrics(pred, tr, predictor.sigma, int(t.n_boot), run.rng)
         metrics["n_failed"] = 0
         summary.update({f"eval/{name}/{k}": v for k, v in metrics.items()})
@@ -244,12 +312,13 @@ def train(cfg: DictConfig) -> Path:
     # copies plus the float32 load of a large model (testS) can exceed the RAM (a run was killed this way).
     _shrink_model_pool(persistent, float(t.get("eval_pool_ram_gb", 0) or 0))
     scored: dict[str, Population] = {"train": tr}   # per split, the models the prompt predictor was scored on
-    for split in dict.fromkeys(roles.eval or []):
-        ev = pop.where([split])
+    eval_splits: list[tuple[str, Population]] = [("xfit", xf)] if xf is not None else []
+    eval_splits += [(split, pop.where([split])) for split in dict.fromkeys(roles.eval or [])]
+    for split, ev in eval_splits:
         if len(ev) == 0:
             continue
         try:
-            metrics, _, scored[split] = evaluate(predictor, persistent, ev, best, int(t.n_boot), run.rng)
+            metrics, pred, scored[split] = evaluate(predictor, persistent, ev, best, int(t.n_boot), run.rng)
         except Exception as e:  # e.g. an architecture the backend cannot load yet; the artifact is saved
             log.error("eval %s failed (%s: %s); skipping this split", split, type(e).__name__, e)
             summary[f"eval/{split}/error"] = f"{type(e).__name__}: {e}"
@@ -257,10 +326,18 @@ def train(cfg: DictConfig) -> Path:
             continue
         summary.update({f"eval/{split}/{k}": v for k, v in metrics.items()})
         _log_split(split, metrics)
+        prompt_preds[split] = (scored[split], pred)
+        write_predictions(run.out_dir, split, scored[split], {"prompt": pred})
         write_metrics(run.out_dir, summary, complete=False)
     if t.get("baselines"):   # prompt-free reference points on the same models
+        base_preds: dict[str, dict[str, np.ndarray]] = {}
         base = baseline_metrics(list(t.baselines), tr, scored, lambda: build_readout(cfg.readout), grid,
-                                standardize)
+                                standardize, out_preds=base_preds, groups=groups,
+                                meta_fn=lambda p: meta_table(Registry.load(cfg.paths.registry).df, p.model_ids))
+        for split, (sp, pred) in prompt_preds.items():   # rewrite the CSVs with the baseline rows added
+            if all(split in bp for bp in base_preds.values()):
+                allp = {"prompt": pred, **{n: bp[split] for n, bp in base_preds.items()}}
+                write_predictions(run.out_dir, split, sp, allp)
         summary.update(base)
         for name in t.baselines:
             log.info("baseline %-10s train lofo=%.3f  %s", name, base[f"baseline/{name}/train/lofo_loss"],
@@ -297,6 +374,8 @@ def predict(cfg: DictConfig) -> pd.DataFrame:
     run = start_run(cfg, "predict")
     prompt, predictor = load_artifact(cfg.predict.artifact)
     meta = predictor.meta
+    if meta.get("meta_columns") or meta.get("shape") or meta.get("zscore_prompt"):
+        raise SystemExit("this artifact used readout.meta_columns / features.shape; predict.py does not support it")
     extractor = build_feature_source(_feature_cfg_from_meta(cfg, meta))
     specs = _resolve_specs(cfg)
     specs = [dataclasses.replace(s, dtype=meta.get("dtype") or s.dtype) for s in specs]

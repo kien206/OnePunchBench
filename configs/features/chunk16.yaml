@@ -4,3 +4,4 @@ d: 16
 l_chunk: 32        # min bytes per chunk: |p| >= d * l_chunk
 prefix: "\n"       # p0, tokenized separately from p
 persist: true      # write log-probs to data/cache
+shape: false      # true: subtract each model's mean over the d chunk features (prompt features only)

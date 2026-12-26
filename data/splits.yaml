@@ -114,6 +114,10 @@ train_min_models: 3
 surrogates:
   qwen2: ["Qwen/Qwen2.5-0.5B", "Qwen/Qwen2.5-0.5B-Instruct"]
   llama3: ["meta-llama/Llama-3.2-1B", "meditsolutions/Llama-3.2-SUN-1B-chat", "NousResearch/Meta-Llama-3-8B"]
+  # added 2026-12-14 (docs/plan_crossfit.md): fewer Qwen-made candidates, gradients for every cross-fit fold
+  gemma3: ["google/gemma-3-270m", "google/gemma-3-1b-pt"]
+  smollm2: ["HuggingFaceTB/SmolLM2-135M", "HuggingFaceTB/SmolLM2-360M"]
+  granite4: ["ibm-granite/granite-4.0-350m-base", "ibm-granite/granite-4.0-1b-base"]
 
 # per-model manual overrides (win over everything)
 overrides: {}

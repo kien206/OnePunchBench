@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
+import pandas as pd
 from omegaconf import DictConfig, OmegaConf
 
 from onepunch.data.benchmarks import load_benchmarks
@@ -33,8 +34,11 @@ class Population:
     benchmarks: list[str]
     n_items: np.ndarray      # [K]
     surrogate_groups: np.ndarray | None = None  # [N] str, "" = no surrogate group (registry column)
+    lineages: np.ndarray | None = None          # [N] str, registry `lineage`; null -> the family
 
     def __post_init__(self) -> None:
+        if self.lineages is None:
+            self.lineages = np.asarray(self.families).astype(object)
         if self.surrogate_groups is None:
             self.surrogate_groups = np.full(len(self.specs), "", dtype=object)
 
@@ -49,7 +53,7 @@ class Population:
         idx = np.flatnonzero(mask)
         return Population([self.specs[i] for i in idx], self.families[idx], self.tokenizers[idx],
                           self.splits[idx], self.params_b[idx], self.S[idx], self.benchmarks, self.n_items,
-                          self.surrogate_groups[idx])
+                          self.surrogate_groups[idx], self.lineages[idx])
 
     def where(self, splits: Sequence[str]) -> "Population":
         return self.subset(np.isin(self.splits, list(splits)))
@@ -74,11 +78,15 @@ def load_population(cfg: DictConfig, splits: Sequence[str] | None = None) -> Pop
         log.warning("dropping %d models with missing scores", int((~keep).sum()))
     df = reg.df.reset_index(drop=True)
     tok = [t if isinstance(t, str) and t else f"unknown:{m}" for t, m in zip(df["tokenizer_hash"], df["model_id"])]
+    fams = df["family"].astype(str).to_numpy()
+    lin = df["lineage"] if "lineage" in df else pd.Series([None] * len(df))
+    lineages = np.array([l if isinstance(l, str) and l else f for l, f in zip(lin, fams)], dtype=object)
     pop = Population(
-        specs=reg.specs(), families=df["family"].astype(str).to_numpy(), tokenizers=np.asarray(tok),
+        specs=reg.specs(), families=fams, tokenizers=np.asarray(tok),
         splits=df["split"].astype(str).to_numpy(), params_b=df["params_b"].astype(float).to_numpy(),
         S=S, benchmarks=names, n_items=np.array([benches[b].n_items for b in names], dtype=float),
         surrogate_groups=np.array([g if isinstance(g, str) else "" for g in df["surrogate_group"]], dtype=object),
+        lineages=lineages,
     )
     return pop.subset(keep)
 
@@ -121,3 +129,19 @@ def start_run(cfg: DictConfig, name: str, exp_defaults: dict[str, Any] | None = 
     rng = seed_everything(int(cfg.seed))
     logger = Logger(cfg.logger, run_cfg=cfg, name=cfg.logger.get("name"))
     return RunContext(cfg, rng, logger, out_dir, OmegaConf.to_container(exp, resolve=True))
+
+
+def split_holdout(tr: Population, lineages: Sequence[str]) -> tuple[Population, Population]:
+    """Split `tr` into (models outside `lineages`, models in `lineages`) for a cross-fit fold.
+
+    Every named lineage must be present in `tr`; the kept part must have >= 2 families."""
+    names = [str(x) for x in lineages]
+    present = sorted(set(map(str, tr.lineages)))
+    unknown = [x for x in names if x not in present]
+    if unknown:
+        raise SystemExit(f"train.holdout_lineages {unknown} not in the training set; present lineages: {present}")
+    held = np.isin(tr.lineages.astype(str), names)
+    kept = tr.subset(~held)
+    if len(set(kept.families)) < 2:
+        raise SystemExit(f"holding out {names} leaves {len(set(kept.families))} training families (need >= 2)")
+    return kept, tr.subset(held)

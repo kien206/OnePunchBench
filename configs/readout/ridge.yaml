@@ -7,3 +7,6 @@ form: auto            # auto | primal | dual
 cv:
   lambda0_grid: [1.0e-4, 1.0e-3, 1.0e-2, 1.0e-1, 1.0, 10.0]
   max_folds: 10       # leave-one-family-out up to this many families, else k family-folds
+meta_columns: []      # metadata appended to the prompt features before the fit, z-scored on the training
+                      # rows of each fit: [log_params, instruct, base_year] = `meta_small` (features/meta.py)
+zscore_prompt: false  # true: also z-score the prompt columns with the training rows of each fit (E1 did)

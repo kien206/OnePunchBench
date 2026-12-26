@@ -49,6 +49,10 @@ train:
   cv_lambda0: true              # choose readout.lambda0 by family-grouped CV (initial and final prompt)
   n_boot: 1000                  # family-bootstrap resamples for evaluation confidence intervals
   baselines: [mean, log_params] # prompt-free reference metrics in metrics.json (eval/baselines.py); [] = off
+  select_groups: family         # held-out unit of the LOFO selector, the lambda0 CV and train_lofo:
+                                # family | lineage (lineage = stricter; families of one pretraining line stay together)
+  holdout_lineages: []          # lineages removed from search, readout and lambda0 CV; scored as split `xfit`
+                                # (cross-fit fold, .claude-plans/plan_crossfit.md)
   eval_pool_ram_gb: 0           # model-pool budget (GB host RAM) for the final evaluation; 0 = empty the
                                 # pool first, then load each model straight to the GPU (each is used once)
 

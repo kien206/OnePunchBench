@@ -2,7 +2,12 @@
 
 Train one prompt. The per-chunk log-probs that any LLM gives to it, through a ridge readout, predict the model's six Open LLM Leaderboard v2 scores.
 
-**Before you explore the code, read [`.claude/CODEBASE.md`](.claude/CODEBASE.md)** (pipeline, maths, data schemas, search, commands, gotchas). For the current state, read the newest file in `.claude/handoffs/` (not `archive/`). All plans are in `.claude-plans/` (not `docs/`); the handoff names only the plans that are still to be built. If the guide and the code disagree, trust the code and fix the guide.
+## Workflow (every agent, every session)
+
+1. **Read the handoff first**, before any other work: the newest file in `.claude/handoffs/` (not `archive/`). It gives the current state, the open decisions and the plans still to build. All plans are in `.claude-plans/` (not `docs/`).
+2. **Then read [`.claude/CODEBASE.md`](.claude/CODEBASE.md)** before you explore the code (pipeline, maths, data schemas, search, commands, gotchas). If the guide and the code disagree, trust the code and fix the guide.
+3. **Explain technical things in STE** (Simplified Technical English): short sentences, one idea per sentence, active voice, the same word for the same thing.
+4. **After a change, update the handoff** (and `.claude/CODEBASE.md` if the code, configs or data schemas changed). Write a short summary: what changed, why, the status, what is next. Do not copy diffs, logs or long tables. Replace old text instead of adding to it, so the files stay short.
 
 ## Rules
 
@@ -11,7 +16,7 @@ Train one prompt. The per-chunk log-probs that any LLM gives to it, through a ri
 - Do not write to `data/registry/` or `data/scores/` while `run_lmeval.sh` or `add_model.py` runs.
 - Do not print `.env`. Commit only if the user asks.
 - **No validation set.** The prompt is selected by leave-one-family-out error on train. Choose all settings on train. **Frozen tests (2026-12-14, lineage splits):** `testI` (interpolation, main claim), `stressS` / `stressC` / `stressT`; list in `data/frozen_tests_2026-12-14.yaml`. Never use them to choose anything, and do not change `lineages` / `seen_models` in `data/splits.yaml`. `dev` is free for development.
-- Reply in STE (Simplified Technical English). Experiments are standalone scripts in `experiments/`.
+- Experiments are standalone scripts in `experiments/`.
 
 ## Commands (from the repo root)
 

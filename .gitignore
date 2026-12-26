@@ -15,3 +15,6 @@ data/lmeval_runs/
 # Claude
 .claude-plans/
 .claude/handoffs/
+
+# out logs
+*.out

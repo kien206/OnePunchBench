@@ -1,6 +1,6 @@
 # OnePunchBench
 
-One prompt `p`, one forward pass per model: byte-chunk log-probabilities of `p`, passed through a ridge readout, predict a model's benchmark scores. Method: `docs/formulation_draft.txt` (bilevel section). Experiment plan: `docs/initial_plan.md`. Stage 2 plan: `docs/plan_model_expansion.md`. Full code guide: [`.claude/CODEBASE.md`](.claude/CODEBASE.md).
+One prompt `p`, one forward pass per model: byte-chunk log-probabilities of `p`, passed through a ridge readout, predict a model's benchmark scores. Method: `docs/formulation_draft.txt` (bilevel section). Experiment plan: `.claude-plans/initial_plan.md`. Stage 2 plan: `.claude-plans/plan_model_expansion.md`. Full code guide: [`.claude/CODEBASE.md`](.claude/CODEBASE.md).
 
 ## Setup
 
@@ -54,7 +54,7 @@ $PY scripts/assign_splits.py                           # family -> split (data/s
 $PY scripts/download_models.py --pool smoke            # weights (safetensors only)
 ```
 
-**Stage 2: our own ground truth with lm-eval**, for models that the leaderboard never scored. lm-eval lives in a separate env (`onepunch-eval`), because its math extra conflicts with Hydra. It is called by subprocess (HF backend, `leaderboard` suite). Plan and contracts: [`docs/plan_model_expansion.md`](docs/plan_model_expansion.md).
+**Stage 2: our own ground truth with lm-eval**, for models that the leaderboard never scored. lm-eval lives in a separate env (`onepunch-eval`), because its math extra conflicts with Hydra. It is called by subprocess (HF backend, `leaderboard` suite). Plan and contracts: [`.claude-plans/plan_model_expansion.md`](.claude-plans/plan_model_expansion.md).
 
 ```bash
 ./run_lmeval.sh                                                               # Gate 0, then all new models (settings at the top)

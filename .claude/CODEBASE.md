@@ -1,7 +1,7 @@
 # OnePunchBench: codebase guide
 
 Purpose: read this file and you do not need to explore the repo again.
-Written 2026-11-29 from the code (working tree on `master`, many files uncommitted). **If this file and the code disagree, the code wins: then fix this file.**
+Written 2026-11-29 from the code (working tree on `master`, many files uncommitted); results and RAM notes updated 2026-12-13. **If this file and the code disagree, the code wins: then fix this file.** Splits rewritten 2026-12-14 (lineages, §7).
 Parts that change often are in section 13 (snapshot). Paths are relative to the repo root. `onepunch/` means `src/onepunch/`.
 Symbols are named, not line-numbered: use `grep -n "def name"`.
 
@@ -35,7 +35,7 @@ Find **one prompt** `p` (bytes). Any LLM reads `p` in one forward pass (no gener
 
 Keep transformers at 4.57.6 in both. Env vars (`.env`, loaded on `import onepunch`; shell values win): `HF_TOKEN, HF_HOME, HF_HUB_OFFLINE, WANDB_API_KEY, WANDB_ENTITY, ONEPUNCH_LMEVAL_BIN, ONEPUNCH_WEIGHTS_STORE, ONEPUNCH_ROOT`.
 
-Tests without GPU/network: `CUDA_VISIBLE_DEVICES= $PY -m pytest -q -m "not slow and not gpu"` (162 passed, 70 deselected, 15 s, checked 2026-11-29).
+Tests without GPU/network: `CUDA_VISIBLE_DEVICES= $PY -m pytest -q -m "not slow and not gpu"` (176 passed, 70 deselected, 20 s, checked 2026-12-13).
 
 ## 3. Layout
 
@@ -45,12 +45,12 @@ Tests without GPU/network: `CUDA_VISIBLE_DEVICES= $PY -m pytest -q -m "not slow 
 | `run_train.sh` | describe_run → train → report_metrics (settings at the top) |
 | `run_lmeval.sh` | Gate 0, then score `data/models/expansion_r2.yaml` with lm-eval |
 | `configs/` | Hydra groups: `backend features readout episodes search pool logger` + `config.yaml` |
-| `experiments/` | `e0_feature_checks.py` (determinism), `t1_baselines.py` (fixed-prompt baselines, Gate 1) |
+| `experiments/` | `e0_feature_checks.py` (determinism), `t1_baselines.py` (fixed-prompt baselines, Gate 1), `e1_metadata_readout.py` (metadata vs prompt features, family and lineage folds, cache only; see `.claude-plans/plan_interpolation.md`) |
 | `scripts/` | data and infra tools (section 6, 8, 11) |
 | `data/` | models, scores, splits, prompts, caches (data, not config). `registry/ scores/ cache/ archive/ lmeval_runs/` are git-ignored |
 | `runs/` | outputs (git-ignored). `runs/lmeval/` = logs of `run_lmeval.sh` |
 | `CLAUDE.md` | short rules + pointer to this file (auto-loaded by Claude Code) |
-| `.claude/handoffs/` | session handoffs: **read the newest one for current state** |
+| `.claude/handoffs/` | session handoffs: **read the newest one for current state** (`archive/` = old) |
 | `onepunch/types.py` | FROZEN shared contracts: table columns, `ModelSpec`, `TokenLogprobs`, `LogprobBackend`, `FeatureSource`, `Episode`, `SearchState`, `Optimizer` |
 | `onepunch/data/` | `paths benchmarks registry scores census splits hub weights` |
 | `onepunch/groundtruth/` | `lmeval_runner` (run/parse lm-eval), `reproduce` (Gate 0) |
@@ -82,7 +82,8 @@ predict(): artifact + any HF model ─► predictions.csv
 4. If the optimizer is not null: compute `benchmark_weights` (train scores), build `EpisodicObjective`, `LofoSelector`, constraints, surrogate schedule → `SearchLoop.run`.
 5. `_cv_lambda0` again on the best prompt; `fit_predictor` on all train models; save artifact and `history.json`.
 6. Evaluate: `train` (in-sample), `train_lofo`, then `roles.eval`. A model that fails to load is skipped and counted (`n_failed`). A failing split writes `eval/<split>/error`.
-7. `baseline_metrics`; write `metrics.json`; wandb summary and artifact.
+   Before the evaluation splits, the model pool is shrunk to `train.eval_pool_ram_gb` (default 0, see §9). `metrics.json` is written (atomic) after the training metrics and after each split with `metrics_complete: false`.
+7. `baseline_metrics`; write `metrics.json` with `metrics_complete: true`; wandb summary and artifact.
 
 `pipeline.predict(cfg)`: rebuilds the feature config and dtype from the artifact's `meta`. Ids not in the registry become `ModelSpec(model_id)`. Adds `true/<bench>` columns; metrics only if ≥ 3 models have full ground truth.
 
@@ -152,25 +153,34 @@ Modules: `census` (archive → registry + scores, pure; `resolve_roots`), `hub` 
 
 ## 7. Splits (`onepunch/data/splits.py`, `data/splits.yaml`)
 
-Unit = **family** = lowercased root of the parent chain, then `family_aliases`. `assign_splits`, in order:
+**Since 2026-12-14: lineage splits, frozen** (`.claude-plans/plan_interpolation.md`). Main claim = interpolation:
+predict models of unseen lineages inside the size / architecture range of train. Extrapolation = stress tests.
+- **family** = lowercased root of the parent chain, then `family_aliases` (the LOFO unit, registry `family`).
+- **lineage** = family, then `lineage_aliases` (lab-level series, e.g. all Qwen; no match = the family). The split unit, registry `lineage` (column added 2026-12-14; old files load with nulls).
+- `lineages:` in `splits.yaml`: `train [qwen, llama3, gemma, smollm, granite, smol_llama]`, `test [mistral, phi, falcon, olmo, internlm, exaone]`, `dev [tinyllama, pythia, bloom, gpt-neo, stablelm2]`, `size_max_b 15`, `seen_models: seen_models_2026-12-14.yaml` (143 models of the smoke / tier_s / tier_s2 pools, whose results were looked at).
+
+`_lineage_splits`, in order (per-model overrides win last):
 1. Unscorable (loader `unsupported*`, `excluded_archs`, merge without one common root) → `excluded`.
-2. Majority of the family is MoE / hybrid / recurrent (`moe` flag or `testC.archs`) → `testC` (beats every list).
-3. First list that matches the family: **calib, testS, testB, testA, train** (`val` is retired; the code still reads a `val:` list if an old file has one).
-4. Family first released after `cutoff_date` 2025-03-13 → `testB` (a default only).
-5. ≥ 3 hub models → `train`, else `excluded`.
-6. A single MoE/hybrid model inside a non-testC family → `excluded`.
-7. Per-model overrides win over all: `splits.yaml overrides` + `data/split_overrides.yaml` (machine-written; wins). So one family can span splits. Today: 4 dense Granite-4.0 models → train, because their arch name matches `*Moe*`.
+2. Train lineage: params > 15B → `stressS`, else `train` (MoE / hybrid variants too, for architecture diversity).
+3. Dev lineage → `dev`.
+4. Test lineage: seen → `dev`; MoE / hybrid / recurrent (`testC.archs` or `moe` flag) → `stressC`; params unknown → `dev`; > 15B → `stressS`; family released after `cutoff_date` 2025-03-13 → `stressT`; else **`testI`**.
+5. Lineage in no list (origin unknown): seen → `dev`; MoE / hybrid → `stressC`; else `excluded`.
 
-| Split | Role |
-| --- | --- |
-| train | episodes + final readout |
-| calib | error bars only (unseen tokenizer) |
-| testA | unseen families, leaderboard era |
-| testB | unseen families, after the leaderboard closed (adds time shift; needs our scores) |
-| testC | held-out architectures |
-| testS | larger models (2.5B and up; phi3, granite3, mistral-nemo, R1-distill-qwen 7B+): size extrapolation, compare with `log_params` |
+| Split | Role | Registry (scored) |
+| --- | --- | --- |
+| train | search + readout | 700 (698) |
+| testI | FROZEN interpolation test (main claim): unseen lineages, dense, ≤ 15B | 119 (mistral 54, phi 38, falcon 17, internlm 4, exaone 3, olmo 3) |
+| stressS | FROZEN: > 15B (train and test lineages) | 114 |
+| stressC | FROZEN: MoE / hybrid / recurrent of test / unknown lineages | 50 |
+| stressT | FROZEN: test-lineage families after the cutoff (empty; for new models we score) | 0 |
+| dev | already evaluated, or dev lineages: free for development, never for claims | 69 |
 
-`surrogate_group`: train models whose `tokenizer_hash` equals a reference model's (groups `qwen2`, `llama3`). Qwen2.5 and Qwen3 share a hash (it ignores added/special tokens). Only these models give gradients.
+**The frozen list is `data/frozen_tests_2026-12-14.yaml`** (283 rows, `model_id@revision`). Never use frozen models to choose anything. `roles.eval` defaults to `[dev]`; pass the frozen splits explicitly only for final results. Registry backup before the change: `data/registry/registry.before_lineage_2026-12-14.json`.
+The old family rule (lists calib / testS / testB / testA / train, cutoff → testB, ≥ 3 models → train) is still in the code and is used when `splits.yaml` has no `lineages:`. Runs before 2026-12-14 used it (splits train, calib, testA, testB, testC, testS).
+
+`surrogate_group`: train models whose `tokenizer_hash` equals a reference model's. Groups (since 2026-12-14): `qwen2` 40 (Qwen2, Qwen2.5, Qwen3, R1-distill-Qwen: one hash, it ignores added/special tokens), `smollm2` 16, `gemma3` 12, `granite4` 6 (incl. the 2 hybrid Granite-4.0-H; their gradient is slow, 30-65 s), `llama3` 5. Before: only `qwen2`, `llama3`. Only these models give gradients; the groups take turns every `rotate_every` steps.
+
+**Cross-fit** (`.claude-plans/plan_crossfit.md`): `train.holdout_lineages=[...]` removes these train lineages from search, selection, lambda0 CV and readout fit (`utils.experiment.split_holdout`); they are scored as split `xfit`. Folds: `scripts/make_crossfit_folds.py --pool tier_s2 --k 5` -> `data/crossfit_folds_tier_s2_k5.yaml` (5 groups of whole lineages: qwen 41 | smollm 18 | granite 13 | gemma 12 | llama3+smol_llama 9). Runner `run_crossfit.sh` (control `search=none` + GCG per fold; `RUN_GCG=0` = controls only), report `scripts/crossfit_report.py <parent> --folds FILE` (per-fold, pooled, per-lineage loss, decision rules).
 
 ## 8. Ground truth with lm-eval
 
@@ -191,6 +201,7 @@ One failing model never stops the batch; exit code 1 if any failed. Useful flags
 - `FeatureExtractor` (default `FeatureSource`): model-major. For each model it loads once, scores all uncached prompts, releases. `backend.dtype` overrides the registry dtype (default **float32**: bf16 features moved ~3% of the between-model spread with batch composition).
 - `HFBackend`: batch 8, right padding, sdpa (→ eager fallback), fp32 LM head, `AutoModelForCausalLM`. Only `loader="hf"`; `hf_vlm_text` raises.
 - `ModelPool`: LRU of weights in host RAM (`pool_ram_gb` 60), moved to GPU on `acquire`, dropped from GPU on `release`. `compact_host` stores lossless bf16 copies. `pin_memory` is off (it caused a host OOM). No OOM retry, no torch.compile.
+  **`pool_ram_gb` does not limit the RAM of the process**: it counts only the bf16 host copies. Why RSS goes far above it: (1) a new model loads in float32 on the CPU, then `_host_copies` makes the bf16 copy (about 6 bytes/param at the same time; a 3.8B model ≈ 23 GB); (2) `acquire` evicts only **after** the load, so the pool is over budget during each load; (3) heap fragmentation from load/evict cycles (likely, not measured); (4) the pool stays full (60 GB) also in the evaluation, where each model is used once. Measured: `step_families=null` → RSS 112 GB, OOM-killed at step 16 (2026-12-04). Cyclic pools → RSS min ≈ 60 GB, peaks 104–106 GB during the search (the selection check over 85 models sets the peak), then killed at 108.6 GB while it loaded a 3.8B testS model in the evaluation (2026-12-09). **Fix since 2026-12-13:** before the evaluation `train` calls `ModelPool.set_capacity(train.eval_pool_ram_gb)` (default 0): idle host copies are evicted, `trim_host_heap()` (gc + glibc `malloc_trim`) gives the memory back, and each evaluation model then loads straight to the GPU and is freed on release. Not built yet: evict before load, `malloc_trim` after each eviction (the search peaks of ~105 GB remain).
 - `LogprobCache`: `data/cache/logprobs/<model>@<rev>.<dtype>/<sha16(p)>_<sha16(p0)>.npz` + 200k-item RAM LRU. Stores **per-token** log-probs, so a new `d` needs no new forward pass. **Not in the key:** tokenizer, transformers version, attention type, batch size. No invalidation: delete the folder.
 - `ParamFeatures` (`features=log_params`): `log(params_b)`, ignores the prompt. Use with `search=none`.
 
@@ -198,7 +209,7 @@ One failing model never stops the batch; exit code 1 if any failed. Useful flags
 
 `SearchLoop.run`, one step `t`:
 1. `schedule(t)` → active surrogate group (`(t // rotate_every) % n_groups`) and its tokenizer.
-2. `objective.new_step`: redraw the **step pool** every `redraw_pool_every` steps or when the group changes (8 families × 3 models = 24; ≥ 1 active model forced in); draw 8 fresh episodes inside it.
+2. `objective.new_step`: take the next **step pool** every `redraw_pool_every` steps or when the group changes. `step_pool_mode: cyclic` (default): train models split by family into pools of ≤ 24 (`partition_step_pools`), used in turn, so every model is used once per cycle (a new cycle starts when all pools are used); `random`: 8 families × 3 models drawn independently, ≥ 1 active model forced in (cyclic adds one if a pool has none); draw 8 fresh episodes inside it.
 3. GCG `before_step`: `G` from episode loss; token gradient, one model at a time. No active model → random swaps + warning.
 4. `propose`: per candidate, random position(s), random token from that position's top-256 (most negative gradient, allowed ids = printable ASCII); keep if `tok(detok(ids)) == ids` for the **active** tokenizer. 64 candidates, up to 4× oversampling.
 5. Constraints: UTF-8, NFC, 512…2048 bytes, ≤ 1024 tokens under one tokenizer per distinct hash in the **whole** pool.
@@ -207,9 +218,9 @@ One failing model never stops the batch; exit code 1 if any failed. Useful flags
 
 **Episodes** (`EpisodeSampler`): standard (family-disjoint) or, with prob `rho` 0.25, tokenizer-disjoint as well. The active group is inner in half of the standard episodes, outer in the other half, inner in tokenizer-disjoint ones. Family-disjointness always holds; sizes shrink with one warning if infeasible. `n_in` 15, `n_out` 9, `n_fam_cap` 3.
 
-Other optimizers: `RandomSwap` (Qwen2.5-0.5B tokenizer), `BestOfN` (random prompts), `none`. Randomness: one `np.random.Generator` from `cfg.seed`. **No checkpoint or resume**: `history.json` is written only at the end.
+Other optimizers: `RandomSwap` (Qwen2.5-0.5B tokenizer), `BestOfN` (random prompts), `none`. Randomness: one `np.random.Generator` from `cfg.seed`. **Checkpoint, no resume**: after every selection check (initial prompt, every `select_every` steps, the end) `SearchLoop` calls `pipeline.write_search_checkpoint` -> `<run>/checkpoint/`. A failed checkpoint write is logged and the search goes on. There is no resume of the optimizer state; to use a stopped run, start a new run with `train.init_prompt=<run>/checkpoint/best_prompt.txt` (`search=none` = readout + evaluation only; `search=gcg` = a new search from that prompt, with a new rng and episodes).
 
-**Cost** (tier_s, 20 steps, 3520 s, old val set of 17 models): warm step ≈ 88 s (gradient ≈ 9 s with 12 active models, 2–3 s with 3). The first step after a validation or pool redraw costs ≈ 500–600 s: the full pass over 65 models (train + old val) pushed weights out of the 60 GB pool (261 evictions in that log).
+**Cost** (tier_s, 20 steps, 3520 s, old val set of 17 models): warm step ≈ 88 s (gradient ≈ 9 s with 12 active models, 2–3 s with 3). The first step after a validation or pool redraw costs ≈ 500–600 s: the full pass over 65 models (train + old val) pushed weights out of the 60 GB pool (261 evictions in that log). tier_s2, `step_families=null`, 64 episodes: ≈ 20 min per step (about 110 evictions per step), then OOM-killed at step 16. tier_s2, cyclic pools (≈ 21 models), 64 episodes: median step 92 s; a step with a selection check (85 models) 13–16 min; 190 steps = 12.3 h, most of it in the selection checks.
 
 ## 11. Evaluation and run files
 
@@ -218,9 +229,11 @@ Baselines (`eval/baselines.py`): `mean` (constant, so its Spearman/Pearson are N
 
 | File in `runs/<date>/<time>_train/` | Content |
 | --- | --- |
-| `metrics.json` | flat keys: `n_train_models, lambda0/{init,final}, select/{init_loss,best_loss}, search/benchmark_weight/<b>, prompt_changed, steps_run, stopped_early, train/lofo_loss, eval/<split>/…, baseline/<name>/<split>/{loss,mae,rmse,spearman,pearson}` |
+| `metrics.json` | written after each evaluation split, final at the end; `metrics_complete` false until then (`report_metrics.py` prints INCOMPLETE). Flat keys: `n_train_models, lambda0/{init,final}, select/{init_loss,best_loss}, search/benchmark_weight/<b>, prompt_changed, steps_run, stopped_early, train/lofo_loss, eval/<split>/…, baseline/<name>/<split>/{loss,mae,rmse,spearman,pearson}` |
 | `history.json` | first record `{step:-1, select_loss}` (initial prompt; runs before 2026-11-29: `val_loss`); then per step `loss` (optimistic, after selection), `loss_before` (honest), `accepted, n_proposed, n_valid, wall_time, gcg/*`, `select_loss` |
 | `artifact/` | `prompt.txt, predictor.npz (W, f_bar, s_bar, sigma, meta), config.yaml, train_models.txt` |
+| `predictions/<split>.csv` | since 2026-12-14: one row per (model, predictor) for train, train_lofo, xfit and each eval split; columns `model_id, family, lineage, predictor (prompt, mean, log_params), pred/<b>..., true/<b>...` |
+| `checkpoint/` | search runs only, written during the search: `best_prompt.txt` (lowest selection loss so far), `current_prompt.txt`, `history.json` (same format as above), `state.json` (`steps_done, finished, best_select_loss, best_at_step, init_select_loss, stall, wall_time_s, best_prompt_bytes, prompt_changed`) |
 | `train.log`, `.hydra/`, `describe/` | logs, config, describe_run output |
 
 Read a run with `scripts/report_metrics.py <run_dir> [--per mae]`. `t1_baselines` writes `t1_baselines.csv`, `gate1.json`.
@@ -233,40 +246,45 @@ Defaults: `backend=hf features=chunk16 readout=ridge episodes=default search=non
 | Key | Default |
 | --- | --- |
 | `scores.sources` / `benchmarks` / `protocol_version` | `[archive, ours]` / the 6 / `oll_v2` |
-| `roles.train / eval` | `[train]` / `[testA, testB, testC, testS, calib]` (no val) |
-| `episodes` | 8 episodes, n_in 15, n_out 9, step pool 8 × 3, `benchmark_weights: noise` |
-| `train.init_prompt, cv_lambda0, n_boot, baselines` | `generic_passage, true, 1000, [mean, log_params]` |
+| `roles.train / eval` | `[train]` / `[dev]` (frozen splits testI / stress* only when passed explicitly; before 2026-12-14: testA, testB, testC, testS, calib) |
+| `episodes` | 8 episodes, n_in 15, n_out 9, step pool ≤ 8 × 3 (`step_pool_mode: cyclic`), `benchmark_weights: noise` |
+| `train.init_prompt, cv_lambda0, n_boot, baselines, eval_pool_ram_gb` | `generic_passage` (or a path ending in `.txt`), `true, 1000, [mean, log_params], 0` |
 | `features` | `chunk1 chunk16 chunk64` (`d`, `l_chunk 32`, `prefix "\n"`), `log_params` |
-| `search` | `none random_swap best_of_n gcg` (gcg: 64 cands, top_k 256, groups [qwen2, llama3], rotate 10, steps 200, select_every 10, patience 5) |
+| `search` | `none random_swap best_of_n gcg` (gcg: 64 cands, top_k 256, groups [qwen2, llama3, gemma3, smollm2, granite4], rotate 10, steps 200, select_every 10, patience 5) |
 | `pool` | `smoke` (12), `tier_s` (88), `tier_s2` (141), `tier_r` (readout/eval, ≤ 14B) |
 | `logger.mode` | online / offline / disabled |
 
 ```bash
 PY=/media/volume/DoubleSteeringLLM/miniconda3/envs/onepunch/bin/python
 $PY scripts/describe_run.py pool=tier_s2 search=gcg          # what a run would use (no GPU; makes a runs/ folder)
-./run_train.sh pool=tier_s2                                  # USER runs this (script defaults: tier_s, gcg, chunk16, 20 steps)
+./run_train.sh                                               # USER runs this (script defaults: tier_s2, gcg, chunk16, 500 steps, select_every 5, patience 10, 64 episodes)
 $PY train.py pool=smoke search=gcg search.loop.steps=3 logger.mode=disabled
 $PY predict.py predict.artifact=<run>/artifact predict.model_ids=[Qwen/Qwen2.5-0.5B]
 $PY experiments/t1_baselines.py pool=tier_s +exp.splits=[train] logger.mode=offline
 $PY scripts/add_model.py --list data/models/expansion_r2.yaml --dry-run
+nohup ./run_crossfit.sh > run_crossfit.out 2>&1 &                # USER runs this (5 folds x control + GCG, ~30 h)
 nohup ./run_lmeval.sh > run_lmeval.out 2>&1 &                # USER runs this
 ```
 
-## 13. Snapshot (2026-11-29; re-check before you rely on it)
+## 13. Snapshot (2026-12-13; re-check before you rely on it)
 
-**State.** The user is running `run_lmeval.sh` for the last 6 models (4 Falcon-H1, 2 granite-4.0-h; all testC). **The split data change (no val, new testS) waits in `.claude/pending/remove_val_splits.patch`** until the job ends; until `assign_splits.py` is run after it, old val models are in no role and unused. Next: patch, then rerun with `pool=tier_s2`. Details: newest file in `.claude/handoffs/`.
+**State.** lm-eval is done: all 141 `tier_s2` models have scores. The val set is gone and the new splits are applied. Details: newest file in `.claude/handoffs/`.
 
-**Registry** 4552 rows. Now: train 720, val 60, calib 15, testA 66, testB 11, testC 85, excluded 3595. After the patch: val 60 → testS 48 + train 12. **Scores** archive 4497 models, ours 51 (47 new + 4 Gate 0).
+**tier_s2 runs.**
+- `2026-11-30/07-57-51_train`: GCG pilot, 20 steps, random 8 × 3 pools (40 of 85 train models seen). Selection loss 0.956 → 0.803. Loss vs `log_params`: train LOFO 0.784 vs 0.868, testA 0.394 vs 0.782 (mostly bias), testB 2.766 vs 2.150, testC 2.457 vs 2.350, testS 5.652 vs 4.710. Not better than `log_params` in general.
+- `2026-12-04/06-24-32_train`: GCG, `step_families=null`, OOM-killed at step 16 (see §9). Its checkpoint: selection loss 0.956 → 0.693 at step 15.
+- `2026-12-09/10-06-32_train` (wandb `zgg7u3dr`): GCG, cyclic pools, default passage, 64 episodes, select_every 5, patience 10. Early stop at step 190; selection loss 0.956 → **0.551** (step ~140). Artifact saved; killed (host RAM) in the testS evaluation, so this folder has no `metrics.json`.
+- `2026-12-13/09-30-36_train`: `search=none` on the saved prompt of the 2026-12-09 run (12 min, no kill with fix A). **Its `metrics.json` holds the full results of the cyclic run**; train and testA/B/C are identical to the killed run's log. Loss / Spearman vs `log_params`: train LOFO 0.564 / 0.605 vs 0.868 / 0.366; testA 0.345 / 0.282 vs 0.782 / 0.304; testB 2.835 / 0.026 vs 2.150 / 0.136; testC 2.721 / 0.028 vs 2.350 / 0.112; testS 6.795 / −0.092 vs 4.710 / 0.468 (pilot 5.652); calib 1.002 vs 0.571 (2 models: noise). Good on train, testA better mostly by bias, no ranking skill on testB/testC, testS worse than the pilot.
+- Slides of both runs: `docs/report_2026-11-30_gcg.html` (+ an owner-only claude.ai artifact, link in the handoff).
+- 2026-12-14, lineage splits (train 93, dev 48): `04-44-56_train` passage, `04-52-08_train` cyclic (search=none). Cross-fit controls `runs/2026-12-14/08-40-45_xfit` (passage, 5 folds): pooled held-out loss 1.041 vs log_params 0.859 vs mean 1.112.
 
-| Pool (scored), after the patch | train | testA | testB | testC | testS | calib |
-| --- | --- | --- | --- | --- | --- | --- |
-| smoke 12 | 9 (5 fam) | 3 | 0 | 0 | 0 | 0 |
-| tier_s 88 | 54 (11) | 18 (11) | 0 | 3 | 11 (2) | 2 |
-| tier_s2 135 of 141 | 85 (17) | 18 (11) | 11 (8) | 8 (6) | 11 (2) | 2 (1) |
+**Registry** 4552 rows (lineage splits, 2026-12-14): train 700, testI 119, stressS 114, dev 69, stressC 50, excluded 3500. **Scores** archive 4497 models, ours 57 (53 new + 4 Gate 0).
 
-tier_s2 train: 40 qwen2, 5 llama3, 40 with no surrogate group (all Gemma-3 and SmolLM2 models among them). Weights: gpqa 0.36, musr 0.69, bbh 0.97, others ≈ 1.
+Pools before 2026-12-14 (old family splits): smoke 12, tier_s 88, tier_s2 141 (train 85, 17 families). Now tier_s2 = train 93, dev 48, no frozen model.
 
-**Results so far (tier_s, seed 0; runs before the val set was removed)**
+tier_s2 train: 40 qwen2, 5 llama3, 40 with no surrogate group (all Gemma-3 and SmolLM2 models among them). Weights: gpqa 0.36, musr 0.69, bbh 0.97, others ≈ 1. (old 85-model train set)
+
+**Older results (tier_s, seed 0; runs before the val set was removed)**
 
 | Run | val loss init → best | testA loss / MAE | note |
 | --- | --- | --- | --- |
@@ -287,25 +305,27 @@ tier_s2 train: 40 qwen2, 5 llama3, 40 with no surrogate group (all Gemma-3 and S
 6. `readout.cv.max_folds` in the config is **not** read; `select_lambda0` always uses its own default (10).
 7. `search.surrogate.rotate_every` should equal `episodes.redraw_pool_every`.
 8. The initial prompt is not checked against the constraints.
-9. Early stop cannot save time with the `run_train.sh` defaults: 4 checks, patience 4.
+9. Early stop: with the `run_train.sh` defaults (500 steps, select_every 5, patience 10) a run stops 50 steps after the last strict improvement. There is no `min_delta`: very small gains reset the count.
 10. `load_population` drops models with any missing score (one warning line only).
 11. A missing `tokenizer_hash` becomes a unique placeholder, so that model counts as its own tokenizer.
 12. `find_results` uses a recursive glob: do not mix `run_groundtruth.py` (no split) with `add_model.py` runs of the same model.
 13. `download_models.py` ignores the weights store; `ensure_weights` raises on a dangling symlink in `HF_HOME/hub`.
 14. `chunk_features_torch` is used only by tests. `types.py` protocols are shared: change with care.
 15. Score `date` of `ours` rows is the parse date, not the run date.
-16. Not tested yet (as of the handoff): feature extraction for the new architectures in the `onepunch` env.
+16. Feature extraction for the new architectures in the `onepunch` env worked in the 2026-11-30 run (all test splits were evaluated).
 17. Hunyuan-0.5B/1.8B-Instruct and MobileLLM-R1-950M (testB) are near chance on MMLU-Pro. Cause not known.
+18. Runs before 2026-12-13 wrote `metrics.json` only at the very end, so a kill in the evaluation lost all eval and baseline numbers (the `eval <split>` lines in `train.log` remain). Now it is written after each split; the baselines are still computed only at the end. The artifact is saved before the evaluation, so `search=none` + `train.init_prompt=<run>/artifact/prompt.txt` recovers a run.
+19. GCG can swap in offensive words (seen in two runs). Check the prompt text before you publish it.
 
 ## 15. Planned, not built
 
-In the formulation or `docs/initial_plan.md`, but no code: candidate screening; evolutionary / LLM-rewrite optimizers; ablation switches (joint loss, fixed split, frozen-W gradient); MLP readout; error bars from calib; per-tokenizer test results; quantized-model test; n-gram contamination check; black-box variant; KV-cache reuse across candidates; search checkpoints; automatic Gates 2 and 3.
+In the formulation or `.claude-plans/initial_plan.md`, but no code: candidate screening; evolutionary / LLM-rewrite optimizers; ablation switches (joint loss, fixed split, frozen-W gradient); MLP readout; error bars from calib; per-tokenizer test results; quantized-model test; n-gram contamination check; black-box variant; KV-cache reuse across candidates; search resume (optimizer state, rng); automatic Gates 2 and 3.
 
 ## 16. Stale docs
 
 `README.md`, `configs/README.md`, `data/README.md`, the `config.yaml` comments and some docstrings were updated on 2026-11-29. Still old:
-- `docs/plan_milestone1.md`: historical (has a banner). `docs/initial_plan.md`: hardware and pool sizes are larger than what we have; see section 15 for what is not built.
-- `docs/plan_model_expansion.md` is current for stage 2 decisions and contracts.
+- `.claude-plans/plan_milestone1.md`: historical (has a banner). `.claude-plans/initial_plan.md`: hardware and pool sizes are larger than what we have; see section 15 for what is not built.
+- `.claude-plans/plan_model_expansion.md` is current for stage 2 decisions and contracts.
 - Old runs call the val split `monitor`.
 
 ## 17. How to extend
